@@ -19,6 +19,12 @@ class XiangqiBoard extends HTMLElement {
         this.coordDots = [];
         this.thinkingPollInterval = null;
         this.gameMeta = null;
+        this._thinkingPollStopped = false;
+        this._validMovesSeq = 0;          // 绿点查询竞态序号：只接受最后一次
+        this._validMovesCache = new Map(); // pieceId@rev -> {moves,captures}
+        this._validMovesAbort = null;     // 取消上一次未完成的绿点查询
+        this._flying = null;              // 乐观落子飞行体
+        this._animSuppressOnce = false;   // 抑制权威回包后的重复滑行
         this.interaction = 'move';
         this._humanSide = '';
         // 能力声明（随机/异步/实时）与局面版本：前端据此决定是否轮询、失败是否重同步
@@ -917,6 +923,19 @@ class XiangqiBoard extends HTMLElement {
 .piece.selected {
     z-index: 20;
 }
+/* 选中瞬间脉动：网络查询绿点的空窗期也有即时反馈 */
+.piece-selecting .piece-body {
+    animation: pieceSelectPulse 0.9s ease-in-out infinite;
+}
+@keyframes pieceSelectPulse {
+    0%, 100% { box-shadow: 0 0 0 3px var(--neon-cyan), 0 0 16px rgba(0, 240, 255, 0.8); }
+    50%      { box-shadow: 0 0 0 3px var(--neon-cyan), 0 0 28px rgba(0, 240, 255, 1), 0 0 44px rgba(0, 240, 255, 0.7); }
+}
+/* 乐观落子飞行体：独立合成层，pointer-events 关闭避免拦截点击 */
+.piece.piece-flying {
+    pointer-events: none;
+    filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.45));
+}
 
 .piece.selected .piece-body {
     box-shadow:
@@ -1649,6 +1668,10 @@ class XiangqiBoard extends HTMLElement {
     border: 1px solid transparent;
 }
 
+.thinking-spinner::before,
+.thinking-spinner::after {
+    will-change: transform;   /* 提升为合成层，转圈不占主线程 */
+}
 .thinking-spinner::before {
     inset: 0;
     border-top-color: var(--ink);
@@ -3320,6 +3343,56 @@ class XiangqiBoard extends HTMLElement {
     // 重新开局 / 回退不触发动画；系统「减少动态效果」时直接落位。
     // 若构建自带 GameExtension（onState），由扩展接管，内置动画整体跳过。
 
+    // 乐观落子：克隆一枚飞行体，用 transform（合成层）从起点滑到终点。
+    // 真实棋子先隐藏，服务端权威回包后由 renderPieces 在新位置重建，视觉连续。
+    _flyPieceOptimistic(pieceId, fromPos, toPos) {
+        const container = this.shadowRoot.getElementById('board-container');
+        if (!container) return;
+        this._clearFlyingPiece(false);
+        const el = container.querySelector(`[data-piece-id="${pieceId}"]`);
+        if (!el) return;
+        const from = this._gridToPercent(fromPos[0], fromPos[1]);
+        const to = this._gridToPercent(toPos[0], toPos[1]);
+        const rect = container.getBoundingClientRect();
+        const dx = (parseFloat(to.left) - parseFloat(from.left)) / 100 * rect.width;
+        const dy = (parseFloat(to.top) - parseFloat(from.top)) / 100 * rect.height;
+        const fly = el.cloneNode(true);
+        fly.removeAttribute('data-piece-id');          // 避免与真实棋子 querySelector 冲突
+        fly.classList.add('piece-flying');
+        fly.classList.remove('selected', 'selecting', 'piece-selecting', 'last-moved', 'capture-target');
+        fly.style.left = from.left;
+        fly.style.top = from.top;
+        fly.style.zIndex = '60';
+        fly.style.transition = 'none';
+        fly.style.transform = 'translate(-50%, -50%)';
+        container.appendChild(fly);
+        el.style.visibility = 'hidden';
+        this._flying = { fly, el };
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+            if (!fly.isConnected) return;
+            fly.style.transition = 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)';
+            fly.style.transform = `translate(-50%, -50%) translate(${dx}px, ${dy}px)`;
+        }));
+    }
+
+    // revert=true 时让飞行体淡出、原棋子淡入（落子被拒的回弹）
+    _clearFlyingPiece(revert = false) {
+        const f = this._flying;
+        if (!f) return;
+        this._flying = null;
+        const { fly, el } = f;
+        if (revert) {
+            if (el && el.isConnected) el.style.visibility = '';
+            if (fly.isConnected) {
+                fly.style.transition = 'opacity 160ms ease';
+                fly.style.opacity = '0';
+                setTimeout(() => fly.remove(), 180);
+            }
+        } else {
+            fly.remove();
+        }
+    }
+
     _animReducedMotion() {
         return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
     }
@@ -3361,6 +3434,15 @@ class XiangqiBoard extends HTMLElement {
         if (this._animPrev === undefined) { this._animPrev = null; this._animPrevHistory = -1; }
         const cur = this._animSnapshot();
         const historyLen = (state.move_history || []).length;
+
+        // 乐观飞行体已把棋子送到终点：本次权威回包只更新快照，不再重复滑行。
+        if (this._animSuppressOnce) {
+            this._animSuppressOnce = false;
+            this._animPrev = cur;
+            this._animPrevHistory = historyLen;
+            this._animGhosts = [];
+            return;
+        }
 
         // 首次渲染 / 重新开局 / 回退：不做动画，只记录快照
         if (!this._animPrev || historyLen <= this._animPrevHistory || historyLen === 0) {
@@ -4024,25 +4106,50 @@ class XiangqiBoard extends HTMLElement {
         this.selectedPiece = piece;
         this.highlightPiece(piece);
 
+        // 即时反馈：点下瞬间让棋子脉动，玩家立刻知道「已接收」，不再有网络空窗期。
+        const selEl = this.shadowRoot.querySelector(`[data-piece-id="${piece.id}"]`);
+        if (selEl) selEl.classList.add('piece-selecting');
+
+        // 竞态保护：连点不同棋子时，只接受最后一次查询的结果；取消上一个请求。
+        const seq = ++this._validMovesSeq;
+        const cacheKey = `${piece.id}@${this._stateRev}`;
+        if (this._validMovesCache.has(cacheKey)) {
+            const cached = this._validMovesCache.get(cacheKey);
+            this.validMoves = cached.moves;
+            this.validCaptures = cached.captures;
+            this.showValidMoves();
+            if (selEl) selEl.classList.remove('piece-selecting');
+            return;
+        }
+        if (this._validMovesAbort) this._validMovesAbort.abort();
+        const ctrl = new AbortController();
+        this._validMovesAbort = ctrl;
         try {
             const resp = await fetch(`${this.apiBase}/api/valid_moves`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ piece_id: piece.id, to: piece.position })
+                body: JSON.stringify({ piece_id: piece.id, to: piece.position }),
+                signal: ctrl.signal
             });
             const data = await resp.json();
+            if (seq !== this._validMovesSeq) return;   // 过期响应，丢弃
             this.validMoves = data.moves || [];
             this.validCaptures = Array.isArray(data.captures) ? data.captures : null;
+            if (this._validMovesCache.size > 200) this._validMovesCache.clear();
+            this._validMovesCache.set(cacheKey, { moves: this.validMoves, captures: this.validCaptures });
             this.showValidMoves();
         } catch (e) {
+            if (e && e.name === 'AbortError') return;
             console.error('获取合法移动失败:', e);
             this._dispatchError('获取合法移动失败', e);
+        } finally {
+            if (seq === this._validMovesSeq && selEl) selEl.classList.remove('piece-selecting');
         }
     }
 
     highlightPiece(piece) {
         this.shadowRoot.querySelectorAll('.piece').forEach(el => {
-            el.classList.remove('selected');
+            el.classList.remove('selected', 'piece-selecting');  // 切换选中时清掉旧棋子的脉动
         });
         const el = this.shadowRoot.querySelector(`[data-piece-id="${piece.id}"]`);
         if (el) el.classList.add('selected');
@@ -4137,8 +4244,10 @@ class XiangqiBoard extends HTMLElement {
         this.selectedPiece = null;
         this.validMoves = [];
         this.validCaptures = null;
+        this._validMovesSeq++;                       // 让在途的绿点查询作废
+        if (this._validMovesAbort) { try { this._validMovesAbort.abort(); } catch (e) {} this._validMovesAbort = null; }
         this.shadowRoot.querySelectorAll('.piece').forEach(el => {
-            el.classList.remove('selected');
+            el.classList.remove('selected', 'piece-selecting');
         });
         this.clearValidMoves();
     }
@@ -4196,6 +4305,14 @@ class XiangqiBoard extends HTMLElement {
     }
 
     async executeMove(pieceId, toPosition, actionType = 'move') {
+        // 乐观动画：点击瞬间立即起飞，动画时长恒定，与网络往返完全解耦。
+        // 服务端成功则用权威状态无感接管；失败则回弹（见下方 catch / 失败分支）。
+        if (actionType !== 'place' && pieceId && !this._animReducedMotion()) {
+            const src = (this.boardState?.pieces || []).find(p => p.id === pieceId && p.is_alive !== false);
+            if (src && Array.isArray(src.position) && Array.isArray(toPosition)) {
+                this._flyPieceOptimistic(pieceId, src.position, toPosition);
+            }
+        }
         this.clearSelection();
         this.shadowRoot.querySelectorAll('.piece').forEach(el => {
             el.classList.remove('ai-moved');
@@ -4210,6 +4327,8 @@ class XiangqiBoard extends HTMLElement {
             }, 2);
 
             if (data.success) {
+                this._animSuppressOnce = true;   // 飞行体已到终点，权威回包不必再滑一次
+                this._clearFlyingPiece(false);
                 this.boardState = data.board_state;
                 if (typeof data.rev === 'number') this._stateRev = data.rev;
                 if (Array.isArray(data.actable_sides)) this.actableSides = data.actable_sides;
@@ -4244,6 +4363,7 @@ class XiangqiBoard extends HTMLElement {
             } else {
                 // 实时/活随机下「点了却被拒」多数不是作弊，是局面在查询与点击之间变了：
                 // 静默重同步一次，别让玩家看到「非法移动」这种像是自己点错的话。
+                this._clearFlyingPiece(true);      // 落子被拒：飞行体淡出、原棋子归位
                 const drift = Boolean(data.stale) || this._timeVarying();
                 this.addMessage(drift ? '局面已变化，已刷新' : (data.message || '移动失败'), 'error');
                 if (drift) await this._resyncBoard();
@@ -4255,6 +4375,7 @@ class XiangqiBoard extends HTMLElement {
                 }
             }
         } catch (e) {
+            this._clearFlyingPiece(true);
             this.addMessage('网络连接失败，请重试', 'error');
             this._dispatchError('移动失败', e);
         }
@@ -4900,22 +5021,21 @@ class XiangqiBoard extends HTMLElement {
         this.shadowRoot.getElementById('input-section')?.classList.remove('input-locked');
         this.shadowRoot.getElementById('command-input').disabled = false;
 
-        if (this.thinkingPollInterval) {
-            clearInterval(this.thinkingPollInterval);
-            this.thinkingPollInterval = null;
-        }
+        this._stopThinkingPoll();
     }
 
+    // 串行轮询：上一个请求返回后才排下一个，杜绝高延迟下请求堆积、回调挤占主线程。
     async pollThinkingStatus() {
-        this.thinkingPollInterval = setInterval(async () => {
+        this._stopThinkingPoll();
+        this._thinkingPollStopped = false;
+        const tick = async () => {
+            if (this._thinkingPollStopped) return;
             try {
-                const resp = await fetch(`${this.apiBase}/api/thinking_status`);
+                const resp = await fetch(`${this.apiBase}/api/thinking_status`, { cache: 'no-store' });
                 const data = await resp.json();
-
                 if (data.thinking) {
                     const textEl = this.shadowRoot.getElementById('thinking-text');
                     const stageEl = this.shadowRoot.getElementById('thinking-stage');
-
                     if (data.stage === 'intent') {
                         textEl.textContent = 'ChatAI 正在理解您的意图...';
                         stageEl.textContent = '阶段: 意图解析';
@@ -4925,9 +5045,20 @@ class XiangqiBoard extends HTMLElement {
                     }
                 }
             } catch (e) {
-                console.error('轮询思考状态失败:', e);
+                // 网络抖动静默，避免刷屏
             }
-        }, 500);
+            if (!this._thinkingPollStopped) {
+                this.thinkingPollInterval = setTimeout(tick, 500);
+            }
+        };
+        tick();
+    }
+    _stopThinkingPoll() {
+        this._thinkingPollStopped = true;
+        if (this.thinkingPollInterval) {
+            clearTimeout(this.thinkingPollInterval);
+            this.thinkingPollInterval = null;
+        }
     }
 
     async showLogs() {
@@ -5981,10 +6112,7 @@ class XiangqiBoard extends HTMLElement {
             clearTimeout(this._gameOverTimer);
             this._gameOverTimer = null;
         }
-        if (this.thinkingPollInterval) {
-            clearInterval(this.thinkingPollInterval);
-            this.thinkingPollInterval = null;
-        }
+        this._stopThinkingPoll();
         if (this._keydownHandler) {
             document.removeEventListener('keydown', this._keydownHandler);
             this._keydownHandler = null;
