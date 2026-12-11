@@ -150,12 +150,84 @@ location / {
 
 ### 多实例（可选）
 
-多个实例共用同一份代码、仅隔离状态：
+多个实例共用同一份代码、仅隔离状态（兼容旧部署）：
 
 ```bash
 CHESS_PORT=9402 CHESS_RUNTIME_DIR=./runtime2 ./start.sh
 CHESS_PORT=9403 CHESS_RUNTIME_DIR=./runtime3 ./start.sh
 ```
+
+---
+
+## 正规构筑与发布（每房独立代码根）
+
+线上多房部署采用「每房一份独立仓库构建」，彻底取代旧的「共享 root 代码 +
+Agent 覆盖同步」。核心是**把两类代码分清**：
+
+| 层 | 内容 | 真源 | 谁来决定 |
+|---|---|---|---|
+| 基线代码 | `run.py` `main.py` `core/` `agent/` `tools/` | 仓库 HEAD，不可变 | 发布脚本同步，Agent 无权改 |
+| 运行时构建 | `games/` `static/`（玩法/美术改动） | active build | Agent 在房内改，按房隔离 |
+
+- 进程级模块（`main/core/agent`）从**房间代码根** `CHESS_CODE_ROOT` 加载；
+  `games/static` 始终走 active build（`active.json` 指向的 `builds/<id>/`）。
+- 两层解耦：发布玩法改动只切 active build、热更新；发布基线代码才需要同步代码根 + 重启进程。
+- state / claims / secret / 令牌都在 `RUNTIME_DIR`，换 build 不丢对局。
+
+### 环境变量
+
+- `CHESS_CODE_ROOT`：房间代码根（进程级代码加载源）。**不设置时**与历史行为完全一致。
+- `CHESS_RUNTIME_DIR`：该房运行时目录（builds/state/logs/claims）。
+
+systemd 每个房间加两行即可，`ExecStart` 与 `WorkingDirectory` 不必改：
+
+```ini
+[Service]
+Environment=CHESS_CODE_ROOT=/opt/chess-demo/rooms/room1
+Environment=CHESS_RUNTIME_DIR=/opt/chess-demo/runtime1
+ExecStart=/usr/bin/python3 /opt/chess-demo/run.py
+WorkingDirectory=/opt/chess-demo
+```
+
+### 发布流程
+
+`tools/release_build.py` 手动/按需触发，不自动发布，全程无网络无凭据。
+
+```bash
+# 1) 预演（不落盘）：看基线 md5、将写哪些目录
+python tools/release_build.py --repo /path/to/repo \
+    --runtime-dir /path/to/runtime1 --room 1 --dry-run
+
+# 2) 正式发布基线（同步仓库 HEAD 到代码根 + 生成新 build + 切指针）
+python tools/release_build.py --repo /path/to/repo \
+    --runtime-dir /path/to/runtime1 --code-root /path/to/rooms/room1 --room 1
+
+# 3) 只想发布玩法、保留房内 Agent 改过的 games/static（不覆盖玩法改动）
+python tools/release_build.py --repo /path/to/repo \
+    --runtime-dir /path/to/runtime1 --code-root /path/to/rooms/room1 \
+    --room 1 --preserve-runtime-assets
+
+# 4) 只校验，不发布：确认某 build 的基线代码 md5 == 仓库 HEAD
+python tools/release_build.py --repo /path/to/repo \
+    --runtime-dir /path/to/runtime1 --verify-only
+# 或指定 build / 代码根：
+python tools/release_build.py --repo /path/to/repo --verify-only --build /path/to/runtime1/builds/<id>
+```
+
+脚本会打印逐文件 md5 对账报告，基线代码任一文件与仓库不一致即以非零码退出。
+`--repo` 既可是本地仓库也可是服务器上的仓库目录；路径全部参数化，无硬编码。
+
+### 回滚
+
+只切指针、热更新，不动代码根与 state：
+
+```bash
+python -c 'import json,pathlib,os; p=pathlib.Path("/path/to/runtime1/active.json"); \
+d=json.loads(p.read_text()); h=d["history"]; d["build"]=h[-1]["build"] if h else ""; \
+h.pop() if h else None; t=p.with_suffix(".tmp"); t.write_text(json.dumps(d,indent=2)); os.replace(t,p)'
+```
+
+基线代码回滚则用仓库对应提交重跑发布脚本（代码根由仓库 HEAD 独占维护）。
 
 ---
 
@@ -176,7 +248,8 @@ CHESS_PORT=9403 CHESS_RUNTIME_DIR=./runtime3 ./start.sh
 | `DEEPSEEK_FIRST_TURN_THINK` | 仅首轮理解指令的思考档位 | `low` |
 | `CHESS_PORT` | 服务端口 | `9401` |
 | `CHESS_HOST` | 监听地址 | `0.0.0.0` |
-| `CHESS_RUNTIME_DIR` | 运行时状态目录 | `./runtime` |
+| `CHESS_RUNTIME_DIR` | 运行时状态目录 | `./runtime`（代码根下） |
+| `CHESS_CODE_ROOT` | 房间代码根（进程级代码加载源） | 启动器所在目录（不设则兼容旧行为） |
 
 模型说明：`deepseek-flash` 对应 DeepSeek-V4.1-Flash；`deepseek-v4.1` 不是合法 ID。
 首轮默认开启 `low` 思考以提升语义消歧准确率，后续步骤关闭以保证速度——

@@ -730,9 +730,24 @@ def hot_publish(session, rules_changed: bool, layout_changed: bool,
 
 
 def _apply_core_changes(build: Build):
+    """把 build 里的核心代码落到进程代码根（兼容旧发布链路）。
+
+    正规构筑（每房独立代码根 + 发布脚本）铁律：
+      - 平台代码基线由仓库 HEAD 经 release_build.py 同步，Agent 无权改写；
+        WRITE_DENIED_PREFIXES 已封禁 main.py/run.py/core/agent。
+      - 因此托管模式（CHESS_CODE_ROOT 已设置）下本函数**主动跳过**：
+        代码根由发布脚本独占维护，绝不接受来自 build 的回写，避免把房间
+        代码根写坏或与仓库基线漂移。tools/ 改动也走发布脚本，不在此回写。
+    """
+    if paths.MANAGED_CODE_ROOT:
+        print("[agent] 正规构筑模式：跳过 _apply_core_changes（代码根由发布脚本管理）",
+              flush=True)
+        return
+
+    # 兼容模式（未设 CHESS_CODE_ROOT，核心版单用户 / 旧多实例）：保留历史行为，
+    # 目标改为 paths.APP_ROOT（此时 == 历史 APP_ROOT，逐字节兼容）。
     import shutil
     from pathlib import Path
-    # 先备份当前核心代码，重启失败时可人工回退
     stamp = time.strftime("%Y%m%d-%H%M%S")
     backup = paths.RUNTIME_DIR / "core_backup" / stamp
     try:
@@ -760,6 +775,7 @@ def _apply_core_changes(build: Build):
                 shutil.copy2(src, dst)
         except Exception as e:
             print(f"[agent] 核心代码同步失败 {item}: {e}", flush=True)
+
 
 
 def _schedule_restart():

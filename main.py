@@ -21,8 +21,11 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-APP_ROOT = Path(__file__).resolve().parent
-for _p in (APP_ROOT, APP_ROOT / "core"):
+# 代码根可被 CHESS_CODE_ROOT 覆盖（每房独立仓库构建）；未设置时保持历史推导。
+# 注入顺序确保 core/agent 从代码根而非 run.py 所在的共享 root 加载。
+_CODE_ROOT_ENV = os.environ.get("CHESS_CODE_ROOT")
+APP_ROOT = Path(_CODE_ROOT_ENV).resolve() if _CODE_ROOT_ENV else Path(__file__).resolve().parent
+for _p in (APP_ROOT, APP_ROOT / "core", APP_ROOT / "agent"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
