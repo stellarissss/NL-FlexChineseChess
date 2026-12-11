@@ -12,8 +12,8 @@ from typing import Any, Dict, List, Optional
 from agent import prompts
 from agent.llm import CLIENT, LLMError
 from agent.tools import TOOLS, ToolContext, dispatch
-from agent.validate import (alive_type_counts, live_type_mismatch,
-                            run_validation)
+from agent.validate import (alive_type_counts, classify_validation_errors,
+                            live_type_mismatch, run_validation)
 from agent.workspace import (CORE_ITEMS, Build, create_build, gc, promote,
                              rollback_last)
 from core import paths
@@ -428,6 +428,12 @@ class AgentRuntime:
         res = await self._validate(self.build, self.game_id)
         if not res.get("ok"):
             ctx.finished = False
+            env_errs, build_errs = classify_validation_errors(res.get("errors") or [])
+            if env_errs and not build_errs:
+                return ("FAILED: 校验失败，但全部是环境/门禁类错误（非构建缺陷）：\n"
+                        + "\n".join(f"- {e}" for e in env_errs)
+                        + "\n禁止为此修改 main.py / core/ 门禁代码；平台已隔离校验子进程。"
+                          "请勿改代码绕过，由人工处理。")
             return "FAILED: 校验未通过，先修复：\n" + "\n".join(f"- {e}" for e in res.get("errors") or [])
         target = ctx.summary or "已按要求完成改造"
         try:
@@ -492,16 +498,19 @@ class AgentRuntime:
         # 活局类型分布一致性：换子必须真的落到当前对局。旧自检只比对
         # 「有没有走法」，从不比对活局 type —— 配置改了 type、热并入却
         # 没搬过去，也能一路绿灯上线（2026-11-11「兵换炮没生效」实案）。
-        # 这一项不依赖代码重启，故 need_restart 时也要查。
-        if layout_changed:
-            try:
-                new_expected = alive_type_counts(session.engine.new_state() or {})
-            except Exception:
-                new_expected = {}
-            mismatch = live_type_mismatch(
-                old_expected, new_expected,
-                alive_type_counts(state_before),
-                alive_type_counts(session.state))
+        # 不再受 layout_changed 门控（基线污染时它是 false，会把 warn 一并跳过）：
+        # ① 发布前后期望增量是否落到活局（原口径）；
+        # ② 直接按 id 比对 active 期望 type 与活局 type（抓 build 间无 diff 的场景）。
+        # 不依赖代码重启，故 need_restart 时也要查；只告警，不回滚。
+        try:
+            new_expected = alive_type_counts(session.engine.new_state() or {})
+        except Exception:
+            new_expected = {}
+        mismatch = sorted(set(
+            live_type_mismatch(old_expected, new_expected,
+                               alive_type_counts(state_before),
+                               alive_type_counts(session.state))
+        ) | set(_live_type_drift(session)))
         # dead：走法归零是真故障（棋子卡死），保留 HEAD 既有回滚保护不变。
         if dead:
             rollback_last()
@@ -585,6 +594,75 @@ def _opening_sig(session) -> Dict[str, int]:
         return {}
 
 
+def _expected_types_by_id(session) -> Dict[str, str]:
+    """当前 active 构建初始布局里「棋子 id → type」的期望表。"""
+    try:
+        pieces = ((session.configs or {}).get("initial_board_state") or {}).get("pieces") or []
+    except Exception:
+        return {}
+    return {p.get("id"): p.get("type") for p in pieces
+            if isinstance(p, dict) and p.get("id") and p.get("type")}
+
+
+def _sync_live_types(session) -> List[str]:
+    """按 id 把活局 type 对齐到 active 初始布局；**只改 type/name，不搬位置**。
+
+    基线污染兜底（2026-11-11 /chess1 实案）：create_build 以历史构建为基线，
+    若那个构建的 initial 已经换过 type，build 间 diff 为空 →
+    touches_initial_layout()=false → adopt_initial_layout() 根本不会被调用，
+    活局永远停在旧 type。所以判据必须是「活局 vs active 期望」，不是
+    「build vs build」。
+
+    为何按 id 比 type 安全：正常对局中吃子/走动只改 is_alive/position，
+    **不改 type**（棋子 id 也稳定），所以 type 差异是换子指令的可靠信号。
+    阵亡棋子也一并对齐（不影响棋谱/回合/胜负，也不回魂）。
+    """
+    try:
+        init_pieces = ((session.configs or {}).get("initial_board_state") or {}).get("pieces") or []
+    except Exception:
+        init_pieces = []
+    tpl_by_id = {p.get("id"): p for p in init_pieces
+                 if isinstance(p, dict) and p.get("id")}
+    changed: List[str] = []
+    for p in (session.state or {}).get("pieces") or []:
+        if not isinstance(p, dict):
+            continue
+        tpl = tpl_by_id.get(p.get("id"))
+        want = (tpl or {}).get("type")
+        if not want or want == p.get("type"):
+            continue
+        p["type"] = want
+        # name 取新布局快照；随后 sync_piece_labels 会按新 type 从
+        # pieces_<side>.json 取回 label，显示与走法一起生效。
+        if tpl.get("name"):
+            p["name"] = tpl["name"]
+        changed.append(str(p.get("id")))
+    if changed:
+        try:
+            session.sync_piece_labels(session.state)
+        except Exception:
+            pass
+        session.save()          # 落盘 + 自增 rev，前端轮询可见
+    return changed
+
+
+def _live_type_drift(session) -> List[str]:
+    """按 id 直接比对 active 期望 type 与活局 type，返回未对齐的 type 列表。
+
+    与 live_type_mismatch 的「发布前后增量」口径互补：基线污染下 build 间
+    无增量，只有这条能抓到「活局仍是旧兵种」。仅用于告警，不回滚。
+    """
+    expected = _expected_types_by_id(session)
+    drift = set()
+    for p in (session.state or {}).get("pieces") or []:
+        if not isinstance(p, dict):
+            continue
+        want = expected.get(p.get("id"))
+        if want and want != p.get("type"):
+            drift.add(str(want))
+    return sorted(drift)
+
+
 def _pick_game(build: Build, current: str) -> str:
     """若 Agent 新建了棋种但没显式切换，保持当前棋种，避免误切。"""
     return current
@@ -607,12 +685,21 @@ def hot_publish(session, rules_changed: bool, layout_changed: bool,
     棋子并同步标签；hot_merge 只补结构性差异：
       · 摆子(initial)改动 -> 按作弊语义更新存活棋子位置；
       · 规则/引擎/名字改动 -> 只并入新字段，绝不拉回玩家已走动的棋子。
+      · 任何发布 -> 再按 id 把活局 type 对齐 active 期望（只 type/name），
+        避免基线污染导致 adopt 没被调用时换子静默失效。
     """
     session.reload(full=False)
     merged = session.hot_merge(layout_changed=layout_changed,
                                rules_changed=rules_changed)
     lay = merged.get("layout") or {}
     cfg = merged.get("config") or {}
+
+    # 基线污染兜底：build 间 diff 为空（layout_changed=False）时，活局仍可能
+    # 停在旧 type。按「活局 vs active 期望」再对齐一次 type（不搬位置、不重开）。
+    type_synced = _sync_live_types(session)
+    if type_synced:
+        emit("info", "活局有 %d 枚棋子兵种与当前配置不一致，已按 active 期望同步"
+             "（只改 type/name，棋谱、回合、位置与胜负保留）" % len(type_synced))
 
     if layout_changed and not lay.get("ok"):
         emit("warn", "初始布局有变动但未能全量并入（%s），当前对局已原样保留"

@@ -10,10 +10,17 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from agent.validate import classify_validation_errors
 from agent.workspace import Build
 
 MAX_READ_LINES = 260
 MAX_TOOL_CHARS = 12000
+
+# 平台/门禁代码写黑名单（可读不可写）：这些文件由人工维护，Agent 改写等于
+# 改裁判。历史事故（2026-11-11 /chess1）：AI 为消除校验 409（房间租约）
+# 越权在 main.py 加 _auto_seat 绕过门禁，制造幽灵占座副作用。
+# tools/ 不整体封锁——prompt 允许修 tools/selftest.py 的 harness 自身 bug。
+WRITE_DENIED_PREFIXES = ("main.py", "run.py", "core/", "agent/")
 
 TOOLS: List[Dict[str, Any]] = [
     {
@@ -223,6 +230,12 @@ class ToolContext:
 
     def guard_write(self, rel: str):
         rel = rel.lstrip("/")
+        for prefix in WRITE_DENIED_PREFIXES:
+            if rel == prefix.rstrip("/") or rel.startswith(prefix):
+                raise PermissionError(
+                    f"{rel} 属于平台/门禁核心代码，Agent 禁止改写。"
+                    f"若校验报 409/need_token 等环境问题，那是校验环境而非构建缺陷，"
+                    f"不要改代码绕过；请在 summary 里上报，由人工处理。")
         if self.allowed_files is not None:
             ok = any(rel == f or rel.startswith(f.rstrip("/") + "/") for f in self.allowed_files)
             if not ok:
@@ -391,6 +404,14 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
                 msg += ("\n⚠ 校验告警（必须逐条核实，确认与本次改动无关或确为有意设计"
                         "才可继续 finish）：\n" + "\n".join(f"- {w}" for w in ws))
             return msg
+        env_errs, build_errs = classify_validation_errors(res.get("errors") or [])
+        if env_errs and not build_errs:
+            # 环境/门禁错误不是构建缺陷：明确告诉 Agent 别再改平台代码，
+            # 否则它会去改 main.py/core 试图「修好」校验（历史实案）。
+            return ("FAILED: 校验未通过，但全部是**环境/门禁类错误**（非构建缺陷）：\n"
+                    + "\n".join(f"- {e}" for e in env_errs)
+                    + "\n不要为此修改 main.py / core/ / 房间门禁代码——平台已隔离校验子进程。"
+                      "这类问题由人工处理；请核实其余构建项，不要反复改代码试图消除它。")
         msg = "FAILED: 校验未通过，禁止 finish，先按下面逐条修好再重新 validate：\n"
         msg += "\n".join(f"- {e}" for e in res.get("errors") or [])
         if ws:

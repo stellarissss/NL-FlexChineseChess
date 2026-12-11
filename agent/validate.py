@@ -636,9 +636,18 @@ async def check_http(build: Build) -> Dict[str, Any]:
     # 否则共用线上 active.json / state，校验进程会读写线上状态（改指针、动对局）。
     # 临时目录不能放构建根目录里：changed_files 按整树 diff，会把运行产物
     # 当成本次改动一起发布出去。
+    #
+    # 门禁隔离（2026-11-11 /chess1 实案）：子进程若继承父进程的 CHESS_ROOM_ID，
+    # 冒烟请求（无座位）会被房间租约 409 拦下。AI 误把 409 当构建缺陷，越权改
+    # main.py 加 _auto_seat 绕过门禁，制造幽灵占座。这里显式清空房间/令牌并
+    # 指向临时 claims 目录，让校验跑在「无门禁」的干净环境里。
     import tempfile
     tmpdir = tempfile.mkdtemp(prefix="chess-validate-")
     env["CHESS_RUNTIME_DIR"] = tmpdir.rstrip("/") + "/runtime"
+    env["CHESS_ROOM_ID"] = ""
+    env["CHESS_REQUIRE_TOKEN"] = "0"
+    env["CHESS_CLAIM_DIR"] = tmpdir.rstrip("/") + "/claims"
+    env.pop("CHESS_TOKENS", None)
     proc = await asyncio.create_subprocess_exec(
         sys.executable, "main.py", cwd=str(build.root), env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -693,6 +702,30 @@ async def check_http(build: Build) -> Dict[str, Any]:
                 pass
         shutil.rmtree(tmpdir, ignore_errors=True)
     return {"ok": not errs, "errors": errs}
+
+
+# 环境/门禁类错误的分诊标记：这类失败不是构建缺陷，禁止引导 Agent
+# 「改代码直到校验通过」（2026-11-11 /chess1 越权改 main.py 实案）。
+ENV_GATE_MARKERS = (
+    "HTTP 409", "409 ", "need_token", "房间租约", "座位", "claim",
+    "CHESS_ROOM_ID", "CHESS_REQUIRE_TOKEN", "CHESS_CLAIM_DIR", "CHESS_TOKENS",
+)
+
+
+def classify_validation_errors(errors: List[str]) -> tuple:
+    """把校验错误分成（环境/门禁类, 构建缺陷类）。
+
+    只按错误文本里的明确标记分类；没标记的仍按构建缺陷处理，避免把真问题
+    误判成环境问题而放行。调用方据此给出不同反馈，但都不放宽 ok 判定。
+    """
+    env_errs, build_errs = [], []
+    for e in errors or []:
+        s = str(e)
+        if any(m in s for m in ENV_GATE_MARKERS):
+            env_errs.append(e)
+        else:
+            build_errs.append(e)
+    return env_errs, build_errs
 
 
 async def run_validation(build: Build, game_id: str, deep: bool = True,
