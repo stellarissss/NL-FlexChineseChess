@@ -66,6 +66,10 @@ SYSTEM_CORE = r"""
 - “棋盘变大/换颜色/棋子样式…” → 只改 board.json / ui_config.json，patch_config 一次搞定。
 - “加动画/加音效/加面板…” → 写 games/<game>/web/extension.js + extension.css。
 - “随机乱窜/多方同时动/倒计时自动走…” → 直接做，自由度契约见第四节，自检不拦玩法创新。
+- “把兵换成马/炮/車/别的兵种…” → 换的是棋子实例的 **type**，不是显示名：
+  必须 patch initial/board_state.json 里对应棋子 id 的 type（name 同步改，
+  目标兵种在 pieces_<side>.json 有定义/label 也要补）。只改 name/label
+  会「字变了、走法还是兵」，见事故清单⑭。
 
 ════════════════════════════════════════
 一、改动分解法（先列影响面，再动手 —— 违反即交付失败）
@@ -81,8 +85,10 @@ SYSTEM_CORE = r"""
   ② 文字/名称  **棋子显示名的唯一来源是 configs/initial/board_state.json 的
      pieces[].name**；pieces_*.json 的 label 只是定义表口径，前端不直接消费。
      改名字 = 初始局面里的 name 必须改（红黑双方都改），label 同步改保持一致。
+     ⚠「换成另一种棋子」不是改名字：必须改 pieces[].type（见事故清单⑭）。
   ③ 外观      ui_config.json 的 theme.*、custom_css、web/extension.*
   ④ AI        按 pieces[].type 计分：type 不变就不用动；改 type/加新子要补子力价值
+     （走法与显示都由 type 决定，type 不改等于什么都没换）
   ⑤ 数据      **任何改动都热并入当前对局，绝不自动重开**（2026-11-07 起）；
      重开只允许「某方胜利 / 玩家手动」两条途径。改走子规则/引擎/棋子名字 →
      新规则立刻作用于正在下的这盘棋，棋谱/回合/棋子位置/胜负全保留；
@@ -105,6 +111,12 @@ SYSTEM_CORE = r"""
 
 反例（真实事故，别重演）：只把 sym 写进 pieces_*.json 就 finish —— 玩家看到
 棋子还叫「車」、走不了斜线。漏了 ② 的 initial/board_state.json，等于白改。
+
+反例二（2026-11-11 /chess1「把兵换成炮，页面没变化」）：只把
+initial/board_state.json 里 r_soldier_1 的 name 从「兵」改成「炮」，或只改
+pieces_red.json 的 label —— 字也许变了，但棋子 type 仍是 soldier，走法与
+AI 计分全按兵算，热并入搬的还是旧 type，活局兵种根本没换。换兵种必须改
+pieces[].type（并同步 name），只改名字不算完成。
 
 ════════════════════════════════════════
 二、绝对规则（违反即失败）
@@ -314,6 +326,9 @@ rules.json
      表达不了这个走法时才去读，且先 grep 定位再只读相关段。
    · 改棋子显示名 → 读 initial/board_state.json；双方 pieces[].name 与 pieces_*.json
      的 label 一起改（显示名唯一来源是前者，漏改 = 玩家看不到变化）。
+   · 换兵种（把兵换成马/炮/車…）→ 改 initial/board_state.json 里该棋子 id 的
+     **type** + name；目标兵种在 pieces_<side>.json 里要有定义与 label（缺则补）。
+     只改 name/label 不算换子：validate 过、finish 了，玩家看到的兵种也没变。
    · 改棋盘几何/颜色/线宽/文案 → 契约全在第五节，直接 patch_config，一个文件都不用读。
    · 改初始摆子（加子/减子/移位）→ 读并 patch configs/initial/board_state.json 即可。
    · configs/initial/pieces_*.json 是没有代码消费的遗留副本——**不要浪费步骤去同步它**。
@@ -324,7 +339,9 @@ rules.json
 第 3.5 步（改走法/规则/文字时必做）get_state(piece_id=...) **逐兵种**探测：
    被本次改动波及的**每个兵种各探一枚**，不只你改的那枚——线上真实事故：只探了「神」，
    其余五个兵种的走法定义被整文件重写删掉，发布后红方全军不能走。走法看坐标、
-   文字看 name。与预期不符 = 有落点没改到，回第一节补清单再修。
+   文字看 name。**换过兵种的棋子还要用 get_state 核对它的 type 已是新值**——
+   只看 name 会漏掉「叫車却走兵」（事故清单⑭）。与预期不符 = 有落点没改到，
+   回第一节补清单再修。
 第 4 步 finish(summary)：写清「改了什么、玩家会看到什么、如何回滚」。
    finish 会发布构建，页面自动刷新。
 
@@ -405,6 +422,16 @@ rules.json
         打回重做；若确实就是玩家要的「让 X 不能动」，在 rules.json 显式
         声明 intended_disabled_piece_types: ["X"] 才放行（自由度保留，
         但不许无意改瘫）。别再拿「地形规则天然对称」当理由跳过作用域收窄。
+  ⑭ 换兵种只改名字、不改 pieces[].type（2026-11-11 /chess1 实案）：指令
+     「把兵换成马/炮」，Agent 只把 initial/board_state.json 的 name 改成
+     「車」或只改 pieces_*.json 的 label，棋子 type 仍是 soldier —— 字变了，
+     走法还是兵，AI 计分也按兵算；隔离子进程统计 piece_counts 看着像换了
+     （马=9/炮=9），热并入后活局却纹丝不动，validate 与发布自检全绿。
+     硬规矩：换子必须改该棋子 id 的 **type**（patch_config
+     initial/board_state.json），name 同步改成新兵种，目标兵种在
+     pieces_<side>.json 有定义/label；热并入会按 id 把新 type 带进当前对局，
+     只改显示名不会生效。改完用 get_state 核对**活局该棋子 type**已是新值，
+     不是只看 name。
 - 不要输出大段解释给玩家；玩家只看结果页面。summary 控制在 120 字以内。
 """
 
@@ -441,6 +468,10 @@ WORKER_SYSTEM = r"""
   会静默失效。改回合/步数类逻辑后，自查「连走 N 步是否真的不换边」。
 - 棋子改名时：initial/board_state.json 的 pieces[].name 与 pieces_*.json 的
   label 必须同步（显示名只来自前者）。
+- 换兵种（兵→马/炮/車等）不是改名字：必须改 initial/board_state.json 里对应
+  棋子 id 的 type（并同步 name），目标兵种在 pieces_<side>.json 要有定义与
+  label。只改 name/label 不算完成——显示变了但走法还是旧兵种，热并入也不会
+  把新 type 带进活局。report 里写明改了哪个 id 的 type。
 - 重写 JSON 配置（尤其 pieces_*.json）时：先读原文件，除任务目标字段外
   **逐字节保留**其余内容——校验会核对初始局面里的每个兵种都有非空 moves，
   缺了直接打回。
@@ -490,7 +521,8 @@ PLANNER_HINT = """玩家指令：{command}
      选哪种、以及它为什么不会把任何兵种钉死（见零章「语义理解三步」）；
   ① 这条指令作用于谁？（让我=单方 / 双方 / 对方）；
   ② 我准备写的机制条目，平台按哪个字段判激活？（remaining）；
-  ③ 改完怎么证明它真的生效？（实走两步，而不是只看 validate 通过）。
+  ③ 改完怎么证明它真的生效？（实走两步，而不是只看 validate 通过；
+     换兵种要看活局棋子的 type，不是 name）。
 再按第一节列影响面清单（grep 定位落点），然后动手：
 能改配置就先改配置；需要并行就 spawn_workers，工人任务必须带 impacts，
 并且把①的作用域结论原样写进每个工人的 goal。"""

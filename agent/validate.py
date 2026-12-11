@@ -539,6 +539,58 @@ def compare_opening(base: Optional[Dict[str, Any]],
     return out
 
 
+def alive_type_counts(state: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    """统计局面里**存活**棋子的 type 分布（is_alive=False 的阵亡棋子不计）。
+
+    残局里有棋子被吃是正常演进；只有统一按「存活棋子」口径统计，新构建
+    期望与当前活局才可比对，才不会把正常残局误判成「换子没生效」。
+    """
+    out: Dict[str, int] = {}
+    for p in ((state or {}).get("pieces") or []):
+        if not isinstance(p, dict) or p.get("is_alive") is False:
+            continue
+        t = p.get("type")
+        if not t:
+            continue
+        t = str(t)
+        out[t] = out.get(t, 0) + 1
+    return out
+
+
+def live_type_mismatch(old_expected: Dict[str, int],
+                       new_expected: Dict[str, int],
+                       live_before: Dict[str, int],
+                       live_after: Dict[str, int]) -> List[str]:
+    """发布后自检：新构建里「换进来」的兵种，是否真的落到了活局。
+
+    2026-11-11 /chess1 实案：AI 把 r_soldier_1 的 type 从 soldier 改成
+    cannon，隔离子进程的 piece_counts 显示「马/炮各 9」一路绿灯；但热并入
+    按 id 复用旧棋子对象、type 没搬过去，活局仍是 9 兵。旧自检只比对
+    「有没有走法」，从不比对活局 type 分布，于是报了成功。
+
+    判定口径（避免过度严格、误伤正常残局）：
+      · 只看期望数**比发布前增多**的 type —— 它才代表这次发布确实换了子；
+        数量没涨的 type 不做判定，避免把已阵亡棋子的数量差当失败。
+      · 这类 type 在活局的数量必须**比发布前增加**。全量未生效（after ==
+        before，包括期望类型在活局里压根不存在）→ 判不一致，触发回滚。
+      · before/after 取自同一个活局的存活棋子（均按 is_alive 过滤），棋子
+        阵亡发生在发布之前，已被 before 吸收，不会因残局减员误伤。
+
+    返回未生效的 type 列表；空列表 = 一致。
+    """
+    old_expected = old_expected or {}
+    new_expected = new_expected or {}
+    live_before = live_before or {}
+    live_after = live_after or {}
+    out: List[str] = []
+    for t, want in new_expected.items():
+        if want <= old_expected.get(t, 0):
+            continue                      # 这次发布没有把该兵种换进来
+        if live_after.get(t, 0) <= live_before.get(t, 0):
+            out.append(t)                 # 换子只改了配置，没落到活局
+    return sorted(out)
+
+
 NODE_CANDIDATES = ["/opt/chess-demo/tools/node/bin/node", "node"]
 
 

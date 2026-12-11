@@ -12,7 +12,8 @@ from typing import Any, Dict, List, Optional
 from agent import prompts
 from agent.llm import CLIENT, LLMError
 from agent.tools import TOOLS, ToolContext, dispatch
-from agent.validate import run_validation
+from agent.validate import (alive_type_counts, live_type_mismatch,
+                            run_validation)
 from agent.workspace import (CORE_ITEMS, Build, create_build, gc, promote,
                              rollback_last)
 from core import paths
@@ -457,6 +458,14 @@ class AgentRuntime:
         expect = stats.get("opening") or {}
         expect_cnt = stats.get("piece_counts") or {}
 
+        # 发布前的期望类型分布：此刻 engine 还指向旧构建，用它做换子增量基线。
+        # 必须在 promote()/hot_publish() 之前取，否则拿到的已经是新构建了。
+        old_expected: Dict[str, int] = {}
+        try:
+            old_expected = alive_type_counts(session.engine.new_state() or {})
+        except Exception:
+            pass
+
         promote(self.build, self.game_id)
         # 发布前留一份对局快照：自检失败回滚时原样恢复，绝不重开
         state_before = copy.deepcopy(session.state)
@@ -466,7 +475,12 @@ class AgentRuntime:
         self.validation = self.validation or {}
 
         # 发布后自检：同一进程里热重载出来的行为必须与干净子进程里的自检一致。
-        # 不一致说明「配置是新的、代码还是旧的」，宁可回滚也不能把坏版本留给玩家。
+        # 两种处置严格分开（用户铁律）：
+        #   dead（走法归零）= 玩家能明确感知的卡死故障 → 保留回滚；
+        #   mismatch（换子没体现/视觉无变化）= 只告警，绝不回滚或中断发布 ——
+        #   中断/重置棋局比「视觉上没变化」更糟。
+        dead: List[str] = []
+        mismatch: List[str] = []
         if not need_restart and expect:
             got = _opening_sig(session)
             got_cnt: Dict[str, int] = {}
@@ -475,19 +489,41 @@ class AgentRuntime:
             dead = [t for t, v in expect.items()
                     if v > 0 and expect_cnt.get(t, 0) > 0
                     and got_cnt.get(t, 0) > 0 and got.get(t, 0) == 0]
-            if dead:
-                rollback_last()
-                session.reload(full=False)
-                # 回滚只换回旧版本，当前对局原样保留（绝不重开）
-                session.state = copy.deepcopy(state_before)
-                session._write_state(session.state)
-                session.state_rev += 1
-                self.emit("error", "发布后自检失败，已自动回滚（当前对局保留）",
-                          "、".join(dead) + " 在线上完全不能动")
-                raise PublishError(
-                    "发布后自检发现规则没有真正生效：" + "、".join(dead)
-                    + " 在线上完全不能动，已自动回滚。请检查引擎里对应走法分支是否被正确修改"
-                      "（不要只改 JSON 就以为生效）。")
+        # 活局类型分布一致性：换子必须真的落到当前对局。旧自检只比对
+        # 「有没有走法」，从不比对活局 type —— 配置改了 type、热并入却
+        # 没搬过去，也能一路绿灯上线（2026-11-11「兵换炮没生效」实案）。
+        # 这一项不依赖代码重启，故 need_restart 时也要查。
+        if layout_changed:
+            try:
+                new_expected = alive_type_counts(session.engine.new_state() or {})
+            except Exception:
+                new_expected = {}
+            mismatch = live_type_mismatch(
+                old_expected, new_expected,
+                alive_type_counts(state_before),
+                alive_type_counts(session.state))
+        # dead：走法归零是真故障（棋子卡死），保留 HEAD 既有回滚保护不变。
+        if dead:
+            rollback_last()
+            session.reload(full=False)
+            # 回滚只换回旧版本，当前对局原样保留（绝不重开）
+            session.state = copy.deepcopy(state_before)
+            session._write_state(session.state)
+            session.state_rev += 1
+            self.emit("error", "发布后自检失败，已自动回滚（当前对局保留）",
+                      "、".join(dead) + " 在线上完全不能动")
+            raise PublishError(
+                "发布后自检发现规则没有真正生效：" + "、".join(dead)
+                + " 在线上完全不能动，已自动回滚。请检查引擎里对应走法分支是否被正确修改"
+                  "（不要只改 JSON 就以为生效）。")
+
+        # mismatch：换子没落到活局（含阵亡棋子换子、视觉无变化）——只告警。
+        # 绝不回滚 / 不抛 PublishError / 不中断发布：玩家感受到的卡顿比「没变化」
+        # 更糟；告警只给开发者在主理人面板排查用，棋局照常继续。
+        if mismatch:
+            self.emit("warn", "换子未在活局体现（发布照常完成，棋局未中断）",
+                      "、".join(mismatch)
+                      + " 新兵种未在活局体现（常见于该棋子已阵亡）；仅告警，不回滚")
 
         self.emit("publish", "已发布新版本", summary)
         # 裁判文件被动过要在结果里亮出来，不允许静默
@@ -593,6 +629,8 @@ def hot_publish(session, rules_changed: bool, layout_changed: bool,
             bits.append(f"{lay['moved']} 枚原位置被占、已就近安放")
         if lay.get("repositioned"):
             bits.append(f"{lay['repositioned']} 枚棋子已换位（对局中立即生效）")
+        if lay.get("type_changed"):
+            bits.append(f"{lay['type_changed']} 枚棋子已换兵种（走法与显示立即生效）")
         emit("info", "初始布局有变动，已并入当前对局（" + "、".join(bits)
              + "，其余棋子与棋谱保留）")
     if rules_changed:

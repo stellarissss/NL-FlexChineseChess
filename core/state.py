@@ -180,11 +180,18 @@ class GameSession:
         新开局才有的棋子按初始位置补进来，该格已被占就就近找空格；
         新开局里没有的棋子撤掉。棋谱/回合/胜负一律保留。
 
+        换子作弊语义（2026-11-11）：按 id 匹配搬运时，若新布局里该 id 的
+        type 与活局不同，必须把活局棋子的 type 改成新 type（改兵种立即生效，
+        不是只改显示名）。type 变化也算「有改动」，不能当作 noop 跳过——
+        否则纯改 type 的发布会被提前 return 掉，玩家看到的兵种永远不变。
+        走法由 type 决定，显示名由 sync_piece_labels 按新 type 重新取配置 label。
+
         实现：先纯计划（不动任何对象），noop 判定通过后才统一落位——
         否则提前 return 会以引用语义污染当前局面。
 
         返回 {"ok": bool, "added": int, "removed": int, "moved": int,
-              "repositioned": int, "noop": bool, "reason": str}；
+              "repositioned": int, "type_changed": int, "noop": bool,
+              "reason": str}；
         ok=False 时调用方应退回 reset()（例如旧局面已损坏）。
         """
         with _STATE_LOCK:
@@ -209,6 +216,16 @@ class GameSession:
             height = int(geom.get("height") or tpl_state.get("height") or 10)
 
             removed = [pid for pid in live if pid not in tpl]
+
+            # 换子（改兵种）：同一 id 在活局与新开局里的 type 可能不同。
+            # 这里只记计划，等阶段 C 统一写到活局旧对象上——提前写会污染局面。
+            type_changes: Dict[str, Any] = {}
+            for pid, p in live.items():
+                if pid not in tpl:
+                    continue
+                new_type = tpl[pid].get("type")
+                if new_type and new_type != p.get("type"):
+                    type_changes[pid] = new_type
 
             # ── 阶段 A：纯计划（存活棋子的新位置），不改任何对象 ──
             death_spots: set = set()
@@ -262,13 +279,26 @@ class GameSession:
                 new_pieces.append(np_)
                 added += 1
 
-            if added == 0 and not removed and repositioned == 0 and moved == 0:
+            # 纯改 type 也算真实改动：漏掉这一条会让「把兵换成炮」的发布
+            # 在这里被当作 noop 提前返回，活局 type 永远停在 soldier。
+            if (added == 0 and not removed and repositioned == 0
+                    and moved == 0 and not type_changes):
                 return {"ok": True, "added": 0, "removed": 0, "moved": 0,
-                        "repositioned": 0, "noop": True, "reason": ""}
+                        "repositioned": 0, "type_changed": 0,
+                        "noop": True, "reason": ""}
 
             # ── 阶段 C：落位（此时才写对象）──
             for p, pos in plan:
                 p["position"] = pos
+            # 换子：把新 type 写回活局对象（阵亡棋子也一起对齐新开局口径，
+            # 不回魂、不改其死亡位置）。name 取新布局的值，随后
+            # sync_piece_labels 会按新 type 从 pieces_<side>.json 取回对应
+            # label —— 显示名与走法一起生效，不会出现「叫車却走兵」。
+            for pid, new_type in type_changes.items():
+                p = live[pid]
+                p["type"] = new_type
+                if tpl[pid].get("name"):
+                    p["name"] = tpl[pid]["name"]
             merged = [p for pid, p in live.items() if pid in tpl]
             merged.extend(new_pieces)
 
@@ -290,6 +320,7 @@ class GameSession:
             self.state_rev += 1
             return {"ok": True, "added": added, "removed": len(removed),
                     "moved": moved, "repositioned": repositioned,
+                    "type_changed": len(type_changes),
                     "noop": False, "reason": ""}
 
     # ── 发布热并入（2026-11-07 架构决策：任何改动都不重开对局）──
