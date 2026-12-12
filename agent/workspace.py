@@ -56,9 +56,19 @@ class Build:
         self.root = root
 
     # ── 路径守卫 ──
-    FORBIDDEN_PREFIXES = ("agent/",)   # Agent 自身运行时，从构建内改等于改裁判
+    # 只拦「写」：agent/ 是 Agent 自身运行时，从构建内改等于改裁判。
+    # 读是诊断视图，允许查看——提示词第二节对平台代码的承诺本就是「可读不可写」。
+    # 曾因读写一视同仁，读 agent/runtime.py 也报「禁止修改」，被 AI 当成可重试的
+    # 普通错误，反复重试 13 次直到 80 步耗尽（P1-D 事故）。
+    FORBIDDEN_PREFIXES = ("agent/",)
 
-    def resolve(self, rel: str) -> Path:
+    def resolve(self, rel: str, *, for_write: bool = False) -> Path:
+        """解析相对路径；仅 for_write=True 时施加平台代码写黑名单。
+
+        读（read / list_dir / tools 的 read_file、grep）走默认，平台源码只读可见；
+        写（write / delete）显式传 for_write=True，与 tools.guard_write 叠加防护，
+        放宽读不构成写后门。
+        """
         rel = (rel or "").lstrip("/")
         target = (self.root / rel).resolve()
         if not str(target).startswith(str(self.root.resolve())):
@@ -67,11 +77,12 @@ class Build:
             raise ValueError(f"非法路径: {rel}")
         if rel.startswith("runtime/") or "/venv/" in f"/{rel}":
             raise ValueError("该路径不可编辑")
-        for p in self.FORBIDDEN_PREFIXES:
-            if rel == p.rstrip("/") or rel.startswith(p):
-                raise ValueError(
-                    f"{p} 是 Agent 自身的运行时代码，禁止修改；"
-                    f"若确需新工具能力，请在 summary 里说明，由人工评估")
+        if for_write:
+            for p in self.FORBIDDEN_PREFIXES:
+                if rel == p.rstrip("/") or rel.startswith(p):
+                    raise ValueError(
+                        f"{p} 是 Agent 自身的运行时代码，禁止修改；"
+                        f"若确需新工具能力，请在 summary 里说明，由人工评估")
         return target
 
     def read(self, rel: str) -> str:
@@ -81,14 +92,14 @@ class Build:
         return p.read_text(encoding="utf-8", errors="replace")
 
     def write(self, rel: str, content: str):
-        p = self.resolve(rel)
+        p = self.resolve(rel, for_write=True)
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(p.suffix + ".tmp")
         tmp.write_text(content, encoding="utf-8")
         os.replace(tmp, p)
 
     def delete(self, rel: str):
-        p = self.resolve(rel)
+        p = self.resolve(rel, for_write=True)
         if p.is_file():
             p.unlink()
 

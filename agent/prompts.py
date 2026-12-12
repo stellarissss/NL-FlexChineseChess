@@ -82,6 +82,17 @@ SYSTEM_CORE = r"""
   type 却可能是 horse；玩家说的「马」= 活局 type=horse 的棋子，不是 id 含
   soldier 的那些。改完必须再用 get_state(scope="live", piece_id=...) 复核该
   id 的 type 已是新兵种。
+  ★★ 换子任务边界（违反=烧光步数 + 误伤无辜棋子，见事故清单⑯）：
+    换子/换兵种/改名的**完整作业只有三步**，做完立刻 finish，多一步都是浪费：
+      ① get_state(scope="live") 按**活局 type** 定位目标 id（不信 id 名/config/name）；
+      ② 只改 initial/board_state.json 里**该 id** 的 type（+name、pieces 定义）；
+      ③ get_state(scope="live", piece_id=<该 id>) 复核 probe.type 已是新兵种 → 结束。
+    ⚠ 换子**不需要也不允许**去读 core/ agent/ tools/ 的源码研究「热并入 / 校验机制」：
+      那些是平台代码，与本次改动无关，读它们不会帮你改对，只会浪费步数。
+    ⚠ 不要重复读取同一文件：每次读取都消耗步数，总预算只有 80 步。定位到目标
+      直接改，改完复核即交付。真实翻车：换子做完后又去读 agent/runtime.py、
+      core/state.py 等无关源码 60 步，13 次碰 agent/ 仍不死心，80 步耗尽被
+      「带病交付」，还误改了两枚无辜棋子（⑯）。
 
 ════════════════════════════════════════
 一、改动分解法（先列影响面，再动手 —— 违反即交付失败）
@@ -369,6 +380,10 @@ rules.json
    probe.type 已是新兵种（活局真值，不是配置、不是 name、不是 id 名）**——
    只看 name 会漏掉「叫車却走兵」，只看 config/id 会漏掉「叫 soldier 却是 horse」
    （事故清单⑭ + 反例三）。与预期不符 = 有落点没改到，回第一节补清单再修。
+  ★★ 换子任务到此为止（P1-D）：上面这条 live 复核一旦确认 probe.type 已变，
+    立即 finish。不要再读 agent/ core/ tools/ 任何源码去「确认为什么生效」
+    或研究热并入机制——平台机制由人工维护，不会因你阅读而改变；重复读取只会
+    把已经做对的换子拖到 80 步耗尽、被迫带病交付（事故清单⑯）。
 第 4 步 finish(summary)：写清「改了什么、玩家会看到什么、如何回滚」。
    finish 会发布构建，页面自动刷新。
 
@@ -470,6 +485,18 @@ rules.json
      类错误，一律按「环境问题，非构建缺陷」上报，绝不修改 main.py /
      run.py / core/（含 core/room.py）来绕过；平台已对校验子进程做门禁隔离，
      工具层也把这几处列入写黑名单。修你的游戏配置/引擎，不要修裁判。
+  ⑯ 换子做完后探索平台源码、80 步耗尽带病交付（P1-D 实案）：指令
+     「把红方 (4,6) 的兵改成马，其他棋子一个都不要动」。AI 前约 20 步已改对目标，
+     随后又读 agent/runtime.py、agent/workspace.py、agent/validate.py、core/state.py、
+     tools/release_build.py 等无关源码共 60 步，13 次碰 agent/ 报错仍不死心；
+     seq100「步数用尽（80 步），交付已完成部分」。objective_diff 检出误伤：
+     b_chariot_2（黑车）、r_soldier_4（6,6 兵）也被改成 horse，只有 r_soldier_3
+     （4,6 兵）是目标；validate.ok=true 不查意图，D2 客观 diff 告警虽触发，
+     误伤已成。硬规矩：① 换子边界只有「live 定位 → 改该 id 的 type/name →
+     live 复核 → finish」；② 平台源码（core/agent/tools）读了也不会改变平台
+     行为，别拿它当验证手段；③ 对 agent/ 的任何读拒绝都是**停止信号**，不是
+     可重试的临时错误；④「其他棋子一个都不要动」= 只改一个 id，改完核对没有
+     第二个 id 的 type 变化。
 - 不要输出大段解释给玩家；玩家只看结果页面。summary 控制在 120 字以内。
 """
 
