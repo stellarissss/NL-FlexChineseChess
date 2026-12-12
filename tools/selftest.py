@@ -216,6 +216,13 @@ def _probe_turn_rhythm(eng, state, configs) -> list:
         lo, hi = int(rs.get("min", 0)), int(rs.get("max", 3))
     except (TypeError, ValueError):
         lo, hi = 0, 3
+    # 本探针专为「随机制能掷出 0 步」设计（下方固定序列含 0，末尾断言棋谱
+    # 必须有 0 步跳过记录）。固定步数棋种（min==max>=1，如「红方每回合固定
+    # 连走 2 步」）v 被夹在 lo..hi，永不掷出 0，该断言成了永不满足的误报，
+    # 会把任何后续任务卡进「同一校验错误反复改」的死循环（P1-E 实案）。
+    # 固定步数的回合节奏由实走机制保证，这里跳过；只有允许 0 步才校验。
+    if lo > 0:
+        return errs
 
     # ① 0 步预算必须是硬门禁：提示点消失 + apply_action 拒绝
     st0 = copy.deepcopy(state)
