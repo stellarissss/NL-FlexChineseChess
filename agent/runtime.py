@@ -42,6 +42,67 @@ READ_ONLY_TOOLS = {"list_files", "read_file", "grep", "get_state"}
 
 RESULT_FILE = paths.RUNTIME_DIR / "last_job.json"
 
+# ── validate 死结软熔断（纯逻辑，可独立单测） ──
+# P1-E：同一校验错误连报 22 次、80 步耗尽。这里只产出「引导文案」由主循环注入
+# messages，不拦截 finish、不改 validate 判定，也不碰环境类错误分诊（那部分仍由
+# tools.py / _finish 各自处理），保持自由度契约。
+VALIDATE_LOOP_THRESHOLD = 4
+
+
+def validate_error_signature(res: Optional[Dict[str, Any]]) -> str:
+    """把一次 validate 结果的错误列表规范化成可比较签名；通过/无错误返回 ''。
+
+    - 只取构建类错误：环境/门禁类错误（409 / need_token / 座位…）走既有分诊，
+      不参与死结判定，避免把「由人工处理」的错误误判成构建死结。
+    - 顺序无关 + 折叠空白：同一组错误的展示顺序或换行变化不影响签名。
+    """
+    if not res or res.get("ok"):
+        return ""
+    errs = res.get("errors") or []
+    if isinstance(errs, str):
+        errs = [errs]
+    use: List[Any] = list(errs)
+    try:
+        env_errs, build_errs = classify_validation_errors(errs)
+        if build_errs:
+            use = build_errs
+        elif env_errs:
+            return ""  # 全是环境/门禁类：走既有分诊，不参与死结判定
+    except Exception:
+        pass
+    norm = [" ".join(str(e).split()) for e in use]
+    return " || ".join(sorted(x for x in norm if x))
+
+
+class ValidateLoopBreaker:
+    """跟踪连续相同的 validate 错误签名；达到阈值返回引导文案，否则 None。
+
+    纯状态机，不依赖运行时/网络，便于单测。软熔断：只产出文案，绝不硬拦
+    finish 或擅自改校验逻辑。
+    """
+
+    def __init__(self, threshold: int = VALIDATE_LOOP_THRESHOLD):
+        self.threshold = max(1, int(threshold))
+        self.signature = ""
+        self.streak = 0
+
+    def observe(self, res: Optional[Dict[str, Any]]) -> Optional[str]:
+        """喂入一次 validate 结果；连续同签名达阈值时返回引导文案，否则 None。"""
+        sig = validate_error_signature(res)
+        if not sig:
+            self.signature, self.streak = "", 0
+            return None
+        if sig == self.signature:
+            self.streak += 1
+        else:
+            self.signature, self.streak = sig, 1
+        if self.streak >= self.threshold:
+            return (f"校验已连续 {self.streak} 次报同一错误，这是死结信号："
+                    "立即停止修改当前文件，回退这些无效改动，改用最小改动方案；"
+                    "若确属平台校验矛盾（非你的构建缺陷），在 summary 里如实上报，"
+                    "禁止再重复同一种修改。")
+        return None
+
 
 class PublishError(RuntimeError):
     """发布后自检不通过 —— 已自动回滚，需要 Agent 继续修。"""
@@ -210,6 +271,7 @@ class AgentRuntime:
                 {"role": "system", "content": prompts.system_prompt()},
                 {"role": "user", "content": hint},
             ]
+            breaker = ValidateLoopBreaker()  # validate 死结软熔断（每个 job 独立计数）
 
             for step in range(MAX_ORCH_STEPS):
                 if time.time() > self.deadline - RESERVE_FOR_DELIVERY:
@@ -264,6 +326,14 @@ class AgentRuntime:
                         messages.append({"role": "tool", "tool_call_id": c["id"], "content": r})
                         if ctx.finished:
                             break
+
+                # validate 死结软熔断：仅在本步真跑了 validate 时观测（避免把上一步
+                # 残留的 self.validation 重复计数）；只注入引导，不硬拦 finish。
+                if any(c["name"] == "validate" for c in calls) and not ctx.finished:
+                    nudge = breaker.observe(self.validation)
+                    if nudge:
+                        self.emit("warn", f"校验死结预警（连续 {breaker.streak} 次）", nudge[:160])
+                        messages.append({"role": "user", "content": nudge})
 
                 # 预算护栏：长时间只读不写，强制推向实施
                 if ctx.writes == 0 and step >= 3 and step % 2 == 1:
