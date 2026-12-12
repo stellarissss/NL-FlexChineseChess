@@ -798,12 +798,30 @@ _TYPE_ALIASES = {
 _CHANGE_WORDS = ("换成", "改为", "改成", "换回", "改回", "换子", "换兵种",
                  "恢复", "还原", "换", "变", "→", "变为")
 
+# 兵种名后紧跟这些词 = 在讨论该兵种的走法/规则/状态，不是「换兵种」。
+# P1-E 之后又抓到两类确定性误报（维度4 指令A/B）：
+#   「红方马走法恢复为正常日字」→「恢复」命中，实为走法恢复；
+#   「红马过河状态不变」→「不变」里的「变」命中，语义恰好相反。
+# 这里只在**紧跟**兵种名（允许一个「的」）时排除，避免误伤真换子汇报
+# （「兵改成马」「从马改回兵」）；「马与其它棋子」不会被排除（隔太远）。
+_RULE_CONTEXT_AFTER = ("走法", "走子", "过河", "位置", "状态", "能力",
+                       "规则", "布局", "将死", "将军")
+
+
+def _is_rule_context(text: str, pos: int, alias_len: int) -> bool:
+    """兵种名后紧跟走法/规则描述词 → True（非换兵种声明）。"""
+    after = text[pos + alias_len: pos + alias_len + 6]
+    if after.startswith("的"):
+        after = after[1:]
+    return after.startswith(_RULE_CONTEXT_AFTER)
+
 
 def _claim_types(summary: str) -> set:
-    """summary 里**声称发生变化**的兵种（规范 type 集合）。
+    """summary 里**声称换兵种**的兵种（规范 type 集合）。
 
     只有出现在变化词附近的兵种名才算数 —— 避免「象棋 / 将士 / 即将」这类
     非换子语境里同形字造成的误报（否则几乎每条 summary 都会被判成换象）。
+    兵种名后紧跟走法/规则/状态描述词时视为讨论规则而非换兵种，跳过。
     """
     text = str(summary or "")
     claimed: set = set()
@@ -814,10 +832,11 @@ def _claim_types(summary: str) -> set:
                 pos = text.find(a, idx)
                 if pos < 0:
                     break
-                window = text[max(0, pos - 8): pos + len(a) + 8]
-                if any(cw in window for cw in _CHANGE_WORDS):
-                    claimed.add(canon)
-                    break
+                if not _is_rule_context(text, pos, len(a)):
+                    window = text[max(0, pos - 8): pos + len(a) + 8]
+                    if any(cw in window for cw in _CHANGE_WORDS):
+                        claimed.add(canon)
+                        break
                 idx = pos + len(a)
     return claimed
 
