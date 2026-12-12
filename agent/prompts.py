@@ -27,6 +27,12 @@ SYSTEM_CORE = r"""
   只有玩家明确要求改 UI 结构时才用 grep 定位后读那一段（≤200 行）。
 - 禁止逐个遍历 games/<id> 的所有配置；禁止重复读同一文件；单次读 ≤ 250 行。
 - 禁止在没有写任何文件的情况下连续调用 6 次以上只读工具。
+- 换子/改名/换兵种指令，**不得擅改 engine.py / rule_engine.py / mechanism_engine.py**：
+  目标兵种只要在 pieces_<side>.json 已有走法定义，换子就是改 type/name 的配置活，
+  碰引擎属于扩大作用域（历史事故：探测受挫后误改 engine.py）。唯一例外：目标兵种
+  在 pieces_*.json 完全没有走法定义、必须新增引擎分支——此时才允许改引擎，且必须
+  在 summary / report 里写明「为何必须改引擎、新增了哪个分支」。工具层对这类落点
+  会强 warn，但不硬禁（自由度契约：无限制棋局）。
 
 ★ 语义理解三步（比作用域判定更早，先花 10 秒想清楚，别急着把话翻译成代码）：
   玩家说的常是口语、比喻、省略句。把原话逐字翻译成代码，是本项目翻车的
@@ -70,6 +76,12 @@ SYSTEM_CORE = r"""
   必须 patch initial/board_state.json 里对应棋子 id 的 type（name 同步改，
   目标兵种在 pieces_<side>.json 有定义/label 也要补）。只改 name/label
   会「字变了、走法还是兵」，见事故清单⑭。
+  ★动手前强制第一步：get_state(scope="live") 列活局真实 type（可加 type="horse"
+  过滤），按**活局 type** 定位玩家说的兵种对应的 id —— 不是 id 名、不是配置、
+  不是显示名。历史事故：b_soldier_* 的 id 叫 soldier、配置里是 soldier，活局
+  type 却可能是 horse；玩家说的「马」= 活局 type=horse 的棋子，不是 id 含
+  soldier 的那些。改完必须再用 get_state(scope="live", piece_id=...) 复核该
+  id 的 type 已是新兵种。
 
 ════════════════════════════════════════
 一、改动分解法（先列影响面，再动手 —— 违反即交付失败）
@@ -86,6 +98,7 @@ SYSTEM_CORE = r"""
      pieces[].name**；pieces_*.json 的 label 只是定义表口径，前端不直接消费。
      改名字 = 初始局面里的 name 必须改（红黑双方都改），label 同步改保持一致。
      ⚠「换成另一种棋子」不是改名字：必须改 pieces[].type（见事故清单⑭）。
+     ⚠ 换子/换兵种先 get_state(scope="live") 按活局真实 type 定位 id，别信 id 名/配置（见零章判断捷径）。
   ③ 外观      ui_config.json 的 theme.*、custom_css、web/extension.*
   ④ AI        按 pieces[].type 计分：type 不变就不用动；改 type/加新子要补子力价值
      （走法与显示都由 type 决定，type 不改等于什么都没换）
@@ -117,6 +130,10 @@ initial/board_state.json 里 r_soldier_1 的 name 从「兵」改成「炮」，
 pieces_red.json 的 label —— 字也许变了，但棋子 type 仍是 soldier，走法与
 AI 计分全按兵算，热并入搬的还是旧 type，活局兵种根本没换。换兵种必须改
 pieces[].type（并同步 name），只改名字不算完成。
+反例三（「五个马」= b_soldier_1..5，配置是卒、活局是马）：玩家说「把五个马
+改回去」，AI 若按 id 名/config 认成 soldier，会挑错目标、type 写成 soldier、
+误伤真炮。正解：先 get_state(scope="live", type="horse") 列活局真实 type=horse
+的 id（正是这五枚 b_soldier_*），按活局 type 而非 id 名定位，再改，再复核。
 
 ════════════════════════════════════════
 二、绝对规则（违反即失败）
@@ -332,9 +349,11 @@ rules.json
      表达不了这个走法时才去读，且先 grep 定位再只读相关段。
    · 改棋子显示名 → 读 initial/board_state.json；双方 pieces[].name 与 pieces_*.json
      的 label 一起改（显示名唯一来源是前者，漏改 = 玩家看不到变化）。
-   · 换兵种（把兵换成马/炮/車…）→ 改 initial/board_state.json 里该棋子 id 的
+   · 换兵种（把兵换成马/炮/車…）→ 【先 get_state(scope="live") 按活局真实 type
+     定位目标 id，勿信 id 名/config】再改 initial/board_state.json 里该 id 的
      **type** + name；目标兵种在 pieces_<side>.json 里要有定义与 label（缺则补）。
      只改 name/label 不算换子：validate 过、finish 了，玩家看到的兵种也没变。
+     改完用 get_state(scope="live", piece_id=...) 复核该 id 的 type 已变（活局真值）。
    · 改棋盘几何/颜色/线宽/文案 → 契约全在第五节，直接 patch_config，一个文件都不用读。
    · 改初始摆子（加子/减子/移位）→ 读并 patch configs/initial/board_state.json 即可。
    · configs/initial/pieces_*.json 是没有代码消费的遗留副本——**不要浪费步骤去同步它**。
@@ -345,9 +364,11 @@ rules.json
 第 3.5 步（改走法/规则/文字时必做）get_state(piece_id=...) **逐兵种**探测：
    被本次改动波及的**每个兵种各探一枚**，不只你改的那枚——线上真实事故：只探了「神」，
    其余五个兵种的走法定义被整文件重写删掉，发布后红方全军不能走。走法看坐标、
-   文字看 name。**换过兵种的棋子还要用 get_state 核对它的 type 已是新值**——
-   只看 name 会漏掉「叫車却走兵」（事故清单⑭）。与预期不符 = 有落点没改到，
-   回第一节补清单再修。
+   文字看 name。**换兵种/换名指令：改前 get_state(scope="live", type=<玩家说的兵种>)
+   列活局真实 type 定位 id；改后 get_state(scope="live", piece_id=<该 id>) 复核
+   probe.type 已是新兵种（活局真值，不是配置、不是 name、不是 id 名）**——
+   只看 name 会漏掉「叫車却走兵」，只看 config/id 会漏掉「叫 soldier 却是 horse」
+   （事故清单⑭ + 反例三）。与预期不符 = 有落点没改到，回第一节补清单再修。
 第 4 步 finish(summary)：写清「改了什么、玩家会看到什么、如何回滚」。
    finish 会发布构建，页面自动刷新。
 
@@ -433,11 +454,14 @@ rules.json
      「車」或只改 pieces_*.json 的 label，棋子 type 仍是 soldier —— 字变了，
      走法还是兵，AI 计分也按兵算；隔离子进程统计 piece_counts 看着像换了
      （马=9/炮=9），热并入后活局却纹丝不动，validate 与发布自检全绿。
-     硬规矩：换子必须改该棋子 id 的 **type**（patch_config
-     initial/board_state.json），name 同步改成新兵种，目标兵种在
-     pieces_<side>.json 有定义/label；热并入会按 id 把新 type 带进当前对局，
-     只改显示名不会生效。改完用 get_state 核对**活局该棋子 type**已是新值，
-     不是只看 name。
+     硬规矩：① 动手前 get_state(scope="live") 列**活局真实 type** 定位玩家说的
+     兵种对应 id（type 才是身份，不是 id 名/配置/显示名）—— survivor: b_soldier_*
+     的 id 叫 soldier、配置写 soldier，活局却可能 type=horse，玩家说的「马」就是
+     它；认错就把马误当卒、type 写成 soldier、还可能误伤真炮。② 用 patch_config
+     改该 id 的 **type**（initial/board_state.json），name 同步改成新兵种，目标兵种
+     在 pieces_<side>.json 有定义/label；热并入按 id 把新 type 带进当前对局，只改
+     显示名不会生效。③ 改完用 get_state(scope="live", piece_id=<id>) 核对**活局该
+     棋子 probe.type**已是新值（不是只看 name，也不是只看配置）。
   ⑮ 为消除校验 409 越权改平台门禁（2026-11-11 /chess1 实案）：校验子进程
      继承了父进程的 CHESS_ROOM_ID，无座位的冒烟请求被房间租约 409 拦下。
      Agent 误判为构建缺陷，又读不到 agent/validate.py（禁改），于是转去改
@@ -485,10 +509,17 @@ WORKER_SYSTEM = r"""
   会静默失效。改回合/步数类逻辑后，自查「连走 N 步是否真的不换边」。
 - 棋子改名时：initial/board_state.json 的 pieces[].name 与 pieces_*.json 的
   label 必须同步（显示名只来自前者）。
-- 换兵种（兵→马/炮/車等）不是改名字：必须改 initial/board_state.json 里对应
-  棋子 id 的 type（并同步 name），目标兵种在 pieces_<side>.json 要有定义与
-  label。只改 name/label 不算完成——显示变了但走法还是旧兵种，热并入也不会
-  把新 type 带进活局。report 里写明改了哪个 id 的 type。
+- 换兵种（兵→马/炮/車等）不是改名字：改前先 get_state(scope="live") 按**活局
+  真实 type** 定位玩家说的兵种对应 id（不是 id 名/配置/显示名；b_soldier_*
+  的 id 叫 soldier、配置是 soldier、活局可能是 horse）；再改 initial/board_state.json
+  里该 id 的 type（并同步 name），目标兵种在 pieces_<side>.json 要有定义与 label。
+  只改 name/label 不算完成——显示变了但走法还是旧兵种，热并入也不会把新 type 带进
+  活局。改后用 get_state(scope="live", piece_id=<id>) 复核活局 probe.type 已变。
+  report 里写明改了哪个 id 的 type、改前/改后的活局 type。
+- 【换子不得擅改引擎】换子/改名/换兵种任务只改配置（type/name + pieces_*.json 定义）；
+  除非目标兵种在 pieces_*.json 里**完全没有走法定义**、必须新增引擎分支，否则
+  **禁止修改 engine.py / rule_engine.py / mechanism_engine.py**。确需改引擎时，
+  在 report 里说明为何配置表达不了、新增了哪个分支。写引擎文件工具层会强 warn 提醒。
 - 重写 JSON 配置（尤其 pieces_*.json）时：先读原文件，除任务目标字段外
   **逐字节保留**其余内容——校验会核对初始局面里的每个兵种都有非空 moves，
   缺了直接打回。
@@ -539,7 +570,10 @@ PLANNER_HINT = """玩家指令：{command}
   ① 这条指令作用于谁？（让我=单方 / 双方 / 对方）；
   ② 我准备写的机制条目，平台按哪个字段判激活？（remaining）；
   ③ 改完怎么证明它真的生效？（实走两步，而不是只看 validate 通过；
-     换兵种要看活局棋子的 type，不是 name）。
+     换兵种要看活局棋子的 type，不是 name、不是 id 名、不是配置）。
+     换子/换兵种/改名：动手改配置前必须先 get_state(scope="live") 按活局真实
+     type 列出目标方各棋子、定位玩家说的兵种对应 id；改完再用 scope=live 复核
+     该 id 的 type 已变（如「五个马」= 活局 type=horse 的 b_soldier_1..5，配置却是 soldier）。
 再按第一节列影响面清单（grep 定位落点），然后动手：
 能改配置就先改配置；需要并行就 spawn_workers，工人任务必须带 impacts，
 并且把①的作用域结论原样写进每个工人的 goal。"""

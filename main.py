@@ -673,6 +673,7 @@ async def agent_status(since: int = 0, job_id: str = ""):
                 "phase": rec.get("phase") or "",
                 "finished_at": rec.get("finished_at") or 0,
                 "validation": rec.get("validation") or {},
+                "objective_diff": rec.get("objective_diff") or [],
                 "restored": True,
             })
             st["events"] = [e for e in (rec.get("events") or []) if e.get("seq", 0) > since]

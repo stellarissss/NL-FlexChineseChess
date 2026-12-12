@@ -3188,6 +3188,7 @@ class XiangqiBoard extends HTMLElement {
                 this.hideThinking();
                 if (result && result.state === 'done') {
                     this.addMessage(`✅ ${result.summary || '改造完成'}`, 'success');
+                    this.addObjectiveDiff(result); // D3
                     await this.sleep(700);
                     await this.softReload();
                 } else if (result && result.state === 'cancelled') {
@@ -3202,6 +3203,7 @@ class XiangqiBoard extends HTMLElement {
                 const finishedAgo = Date.now() / 1000 - st.finished_at;
                 if (finishedAgo >= 0 && finishedAgo < 120) {
                     this.addMessage(`✅ ${st.summary}`, 'success');
+                    this.addObjectiveDiff(st); // D3
                     if (st.finished_at * 1000 > this._bootTs - 1500) {
                         // 改造在本页加载前后几秒内才发布：就地应用，别让玩家停在旧版本上
                         await this.sleep(900);
@@ -3549,6 +3551,7 @@ class XiangqiBoard extends HTMLElement {
                 const r = JSON.parse(raw);
                 if (Date.now() - r.ts < 90000 && r.summary) {
                     this.addMessage(`✅ ${r.summary}`, 'success');
+                    this.addObjectiveDiff(r); // D3：有则显示，无则跳过
                 }
             }
         } catch (e) {}
@@ -4663,6 +4666,7 @@ class XiangqiBoard extends HTMLElement {
             if (result && result.state === 'done') {
                 const summary = result.summary || '改造完成';
                 this.addMessage(`✅ ${summary}`, 'success');
+                this.addObjectiveDiff(result); // D3：AI 自述下方列出客观变更
                 await this.sleep(700);
                 // 就地应用改造结果；整页 reload 在移动端会退回加载界面且体验割裂
                 await this.softReload();
@@ -5175,6 +5179,42 @@ class XiangqiBoard extends HTMLElement {
         container.appendChild(msg);
         container.scrollTop = container.scrollHeight;
 
+        while (container.children.length > 50) {
+            container.removeChild(container.firstChild);
+        }
+    }
+
+    // D3：客观变更展示区（只读，以客观 diff 为准）。
+    // result.objective_diff 来自后端 compute_objective_diff，是「实际写了什么」；
+    // 与紧邻上方的 AI summary（自述）分栏对照，避免谎报 summary 误导玩家。
+    addObjectiveDiff(result) {
+        const diff = result && result.objective_diff;
+        if (!Array.isArray(diff) || diff.length === 0) return;
+        const container = this.shadowRoot.getElementById('ai-messages');
+        if (!container) return;
+        const box = document.createElement('details');
+        box.className = 'message objective-diff';
+        box.open = false;
+        const sum = document.createElement('summary');
+        sum.textContent = `客观变更（实际生效，${diff.length} 项）— 以本栏为准，上方为 AI 自述`;
+        box.appendChild(sum);
+        const list = document.createElement('div');
+        list.className = 'objective-diff-list';
+        const label = (d) => {
+            const scope = d.scope === 'rules' ? '规则·' : '';
+            const f = { type: '兵种', name: '显示名', side: '阵营',
+                        is_alive: '存活', position: '位置', presence: '棋子' }[d.field] || d.field;
+            return `${scope}${d.id || ''} · ${f}`;
+        };
+        diff.forEach((d) => {
+            const row = document.createElement('div');
+            row.className = 'objective-diff-row';
+            row.textContent = `${label(d)}：${JSON.stringify(d.from)} → ${JSON.stringify(d.to)}`;
+            list.appendChild(row);
+        });
+        box.appendChild(list);
+        container.appendChild(box);
+        container.scrollTop = container.scrollHeight;
         while (container.children.length > 50) {
             container.removeChild(container.firstChild);
         }

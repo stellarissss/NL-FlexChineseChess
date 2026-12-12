@@ -259,6 +259,39 @@ body {
     color: var(--ink);
 }
 
+/* D3：客观变更（只读折叠区）——与上方 AI 自述分栏，以客观 diff 为准 */
+.message.objective-diff {
+    border-left: 2px dashed var(--ink-light);
+    padding-top: 6px;
+    padding-bottom: 6px;
+}
+.message.objective-diff > summary {
+    cursor: pointer;
+    font-weight: 600;
+    list-style: none;
+    padding-left: 14px;
+    color: var(--ink-medium);
+}
+.message.objective-diff > summary::-webkit-details-marker {
+    display: none;
+}
+.message.objective-diff > summary::before {
+    content: '▸ ';
+}
+.message.objective-diff[open] > summary::before {
+    content: '▾ ';
+}
+.objective-diff-list {
+    margin-top: 6px;
+    padding: 4px 0 2px 14px;
+    font-size: 0.82rem;
+    line-height: 1.7;
+}
+.objective-diff-row {
+    color: var(--ink-medium);
+    word-break: break-all;
+}
+
 /* ═══════════════════════════════════════════════════════════════
    Rules — Numbered Lists
    ═══════════════════════════════════════════════════════════════ */

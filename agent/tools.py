@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import re
 from pathlib import Path
@@ -117,11 +118,15 @@ TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_state",
-            "description": "查看当前棋种、棋盘、配置键、局面概要与已有棋种列表。传 piece_id 可探测该棋子的实际合法走法（验证规则改动是否真的生效）。",
+            "description": "查看当前棋种、棋盘、配置键、局面概要与已有棋种列表。传 piece_id 探测该棋子在开局下的合法走法。换子/换兵种/改名时：先传 scope=\"live\" 列出活局真实 type（支持 type 过滤），按 type 定位棋子 id，改完再用活局模式复核 type 真值——活局 type 常与 initial 配置不同。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "piece_id": {"type": "string", "description": "可选。探测该棋子在开局下的合法走法，如 r_chariot_1"},
+                    "piece_id": {"type": "string", "description": "可选。探测该棋子的合法走法；scope=live 时用活局局面，否则用开局配置"},
+                    "scope": {"type": "string", "enum": ["config", "live"],
+                              "description": "默认 config（开局配置，向后兼容）。换子/换兵种/改名必须传 live：读当前对局真实棋子 type/name/id，而非 initial 配置"},
+                    "type": {"type": "string",
+                             "description": "仅 scope=live 生效。按活局真实 type 过滤（如 horse/soldier/cannon），把玩家说的兵种精确映射到棋子 id"},
                 },
             },
         },
@@ -224,6 +229,12 @@ class ToolContext:
         self.spawn_hook: Optional[Callable] = None
         self.validate_hook: Optional[Callable] = None
         self.finish_hook: Optional[Callable] = None
+        # D1：由运行时以闭包注入，返回当前活局 state（含真实 type）。工具运行在
+        # orchestrator 进程、ctx 本身不持有 session，沿用 finish_hook 的注入模式。
+        # 未注入时 get_state 的 live 模式退化为读 STATE_DIR/<game>/board_state.json。
+        self.live_state_hook: Optional[Callable] = None
+        # D4：本轮玩家指令原文，供 write_file/edit_file 判断是否为换子指令。
+        self.command: str = ""
         self.notes: List[str] = []
         self.writes: int = 0
         self.reads: int = 0
@@ -285,7 +296,7 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
             return "ERROR: content 不能为空"
         b.write(rel, content)
         ctx.writes += 1
-        return f"OK 已写入 {rel}（{len(content)} 字符）"
+        return f"OK 已写入 {rel}（{len(content)} 字符）" + _swap_engine_warning(ctx, rel)
 
     if name == "edit_file":
         rel = args["path"].lstrip("/")
@@ -310,7 +321,7 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         text = text.replace(old, new) if args.get("replace_all") else text.replace(old, new, 1)
         b.write(rel, text)
         ctx.writes += 1
-        return f"OK 已修改 {rel}"
+        return f"OK 已修改 {rel}" + _swap_engine_warning(ctx, rel)
 
     if name == "delete_file":
         rel = args["path"].lstrip("/")
@@ -352,25 +363,78 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
                         for k, v in _load_configs(b, ctx.game_id).items()},
             "points": "配置在 games/%s/configs/，初始局面在 configs/initial/board_state.json" % ctx.game_id,
         }
-        # 探针：piece_id 存在时，用构建里的真实引擎算该棋子的合法走法。
-        # 改完规则/走法后必须先探测再 finish，防止「配置写对了但引擎没生效」。
+        scope = (args.get("scope") or "config")
+        scope = "live" if scope == "live" else "config"  # 任何其它值一律向后兼容为 config
         pid = args.get("piece_id")
+
+        # ── D1：活局模式 ──
+        # 玩家说的兵种是「活局真实 type」，不是 id 名，也不是 initial 配置的 type。
+        # 历史事故（b_soldier_* 的 id 叫 soldier、配置是 soldier、活局却是 horse）
+        # 就是因为 AI 只看了配置。这里把活局真值暴露给 Agent。
+        live_state = None
+        if scope == "live":
+            live_state = _read_live_state(ctx)
+            if live_state is None:
+                info["scope"] = "live"
+                info["live_error"] = ("读不到当前活局 state（无 live_state_hook，"
+                                      "且 STATE_DIR/%s/board_state.json 不存在）。"
+                                      "换子前必须拿到活局真值，请勿凭 id 名或配置猜测。" % ctx.game_id)
+                return json.dumps(info, ensure_ascii=False)
+            info["scope"] = "live"
+            info["state_source"] = live_state.get("__source", "live")
+            info["current_turn"] = live_state.get("current_turn")
+            info["hint"] = ("以下 pieces 是当前活局真实棋子；type 是活局真值，"
+                            "可能与 initial 配置不同。按 type 定位玩家说的兵种对应的 id，"
+                            "不要用 id 名/显示名/配置猜测。改完务必再用 scope=live 复核该 id 的 type。")
+            want_type = (args.get("type") or "").strip()
+            pieces = []
+            for p in live_state.get("pieces", []):
+                if not isinstance(p, dict):
+                    continue
+                if want_type and str(p.get("type")) != want_type:
+                    continue
+                pieces.append({
+                    "id": p.get("id"), "type": p.get("type"), "name": p.get("name"),
+                    "side": p.get("side"), "is_alive": p.get("is_alive", True),
+                    "position": p.get("position"),
+                })
+            info["type_filter"] = want_type
+            info["count"] = len(pieces)
+            info["pieces"] = pieces
+
+        # 探针：piece_id 存在时用真实引擎算合法走法。
+        # config 模式用 eng.newState()（开局配置，原行为）；
+        # live 模式用活局 state（改动已热并入时对活局探测才有意义）。
         if pid:
             try:
                 eng = load_engine(ctx.game_id, b.root, _load_configs(b, ctx.game_id))
-                st = eng.new_state()
-                pc = next((p for p in st.get("pieces", []) if p.get("id") == pid), None)
+                if scope == "live":
+                    st = live_state
+                    pool = st.get("pieces", [])
+                else:
+                    st = eng.new_state()
+                    pool = st.get("pieces", [])
+                pc = next((p for p in pool if p.get("id") == pid), None)
                 if not pc:
-                    info["probe_error"] = f"开局里没有 id={pid} 的棋子，可用棋子: " + \
-                        ", ".join(p["id"] for p in st.get("pieces", [])[:32])
+                    where = "活局" if scope == "live" else "开局"
+                    info["probe_error"] = f"{where}里没有 id={pid} 的棋子，可用棋子: " + \
+                        ", ".join(str(p.get("id")) for p in pool[:32])
                 else:
                     acts = eng.legal_actions(st, piece_id=pid)
-                    info["probe"] = {
+                    probe = {
                         "piece": pc.get("name"), "type": pc.get("type"),
                         "position": pc.get("position"),
                         "moves_count": len(acts),
                         "moves": [a.get("to") for a in acts[:60]],
                     }
+                    if scope == "live":
+                        probe["side"] = pc.get("side")
+                        probe["is_alive"] = pc.get("is_alive", True)
+                        probe["current_turn"] = st.get("current_turn")
+                        if not acts and pc.get("side") != st.get("current_turn"):
+                            probe["note"] = ("该棋子非当前行动方，走法为空属正常（引擎只算当前方走法）；"
+                                             "要查它的走法请核对 pieces_*.json 定义，勿据此误判引擎坏掉。")
+                    info["probe"] = probe
             except Exception as e:
                 info["probe_error"] = f"{type(e).__name__}: {e}"
         return json.dumps(info, ensure_ascii=False)
@@ -443,6 +507,69 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         return "OK 已提交"
 
     return f"ERROR: 未知工具 {name}"
+
+
+# D4：换子类指令关键词；命中且写引擎文件时给强 warn（不硬禁，守自由度契约）。
+_SWAP_COMMAND_RE = re.compile(
+    r"换兵种|换成|换子|改成.{0,4}(马|炮|車|车|象|相|士|仕|兵|卒|将|帅|将|horse|cannon|chariot|elephant)|"
+    r"(马|炮|車|车|象|相|士|仕|兵|卒|将|帅)改成|把.{0,8}(换|改).{0,4}(棋|兵|子)|"
+    r"改名|换个?兵"
+)
+# 引擎文件：games/<game>/(engine|rule_engine|mechanism_engine).py
+_ENGINE_FILE_RE = re.compile(r"^games/[^/]+/(engine|rule_engine|mechanism_engine)\.py$")
+
+
+def _swap_engine_warning(ctx: "ToolContext", rel: str) -> str:
+    """D4：换子指令写引擎文件时返回强 warn 文案；否则返回空串。
+
+    只提示、不拦截 —— 用户铁律：不能因防错把 Agent 改引擎的能力硬禁死
+    （无限制棋局）。唯一合法例外是目标兵种在 pieces_*.json 无走法定义。
+    """
+    command = getattr(ctx, "command", "") or ""
+    if not (_SWAP_COMMAND_RE.search(command) and _ENGINE_FILE_RE.match(rel)):
+        return ""
+    return (
+        "\n⚠【强提醒·换子不得擅改引擎】本轮是换子/改名类指令，而你要写的是引擎文件 "
+        f"{rel}。目标兵种只要在 pieces_<side>.json 已有走法定义，换子就应只改 "
+        "initial/board_state.json 的 type/name（+ pieces_*.json 缺则补）——写引擎属于"
+        "扩大作用域，历史事故里 AI 探测受挫就误改过 engine.py。除非该兵种在 "
+        "pieces_*.json 完全没有走法定义、必须新增引擎分支，否则请撤销这次写入。工具"
+        "未硬拦（自由度契约），若确需改引擎，必须在 summary/report 里说明为何配置"
+        "表达不了、新增了哪个分支。"
+    )
+
+
+def _read_live_state(ctx: "ToolContext") -> Optional[Dict[str, Any]]:
+    """读取当前对局的**真实** state（含活局 type/name/id）。
+
+    两条途径，按优先级：
+      1. ctx.live_state_hook —— 运行时以闭包注入的 session.state（最权威，
+         与前端/裁判同一份内存对象附近）。沿用 finish_hook 的注入模式。
+      2. 磁盘权威状态 STATE_DIR/<game>/board_state.json —— hook 未注入时
+         （如独立脚本、工具直接调用）的兜底。
+    取不到返回 None，绝不用 new_state()/配置冒充活局 —— 那是本次事故的根因。
+    """
+    hook = getattr(ctx, "live_state_hook", None)
+    if callable(hook):
+        try:
+            st = hook()
+            if isinstance(st, dict) and st.get("pieces"):
+                st = copy.deepcopy(st)
+                st["__source"] = "session.state"
+                return st
+        except Exception:
+            pass
+    try:
+        from core import paths
+        p = paths.STATE_DIR / ctx.game_id / "board_state.json"
+        if p.exists():
+            st = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(st, dict) and st.get("pieces"):
+                st["__source"] = str(p)
+                return st
+    except Exception:
+        pass
+    return None
 
 
 def _load_configs(b: Build, game_id: str) -> Dict[str, Any]:

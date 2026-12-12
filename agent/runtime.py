@@ -66,6 +66,9 @@ class AgentRuntime:
         self.logs: List[Dict[str, Any]] = []
         self.steps: int = 0
         self.deadline: float = 0.0
+        # D2/D3：本次发布的客观变更清单（按 id 的 type/name 等字段变化 + 规则配置）。
+        # 只用于告警与展示，绝不参与回滚/中断判定。
+        self.objective_diff: List[Dict[str, Any]] = []
 
     # ── 事件 ──
     def emit(self, kind: str, text: str, detail: str = ""):
@@ -95,6 +98,7 @@ class AgentRuntime:
             "error": self.error,
             "finished_at": self.finished_at,
             "validation": self.validation,
+            "objective_diff": self.objective_diff,
             "game": self.game_id,
             "events": [e for e in self.events if e["seq"] > since],
             "token": METER.snapshot(),
@@ -120,6 +124,7 @@ class AgentRuntime:
                 "finished_at": self.finished_at,
                 "events": self.events[-120:],
                 "validation": self.validation or {},
+                "objective_diff": self.objective_diff or [],
             }
             tmp = RESULT_FILE.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -154,11 +159,13 @@ class AgentRuntime:
         self.summary = ""
         self.error = ""
         self.validation = {}
+        self.objective_diff = []
         self.steps = 0
         self.started_at = time.time()
         self.finished_at = 0.0
         self.deadline = self.started_at + HARD_BUDGET
         self.game_id = session.game_id
+        self._session = session  # D1/D4：供 worker ctx 注入活局快照与指令关键词
         self.emit("start", f"收到指令：{command}")
 
         self.task = asyncio.create_task(self._run(command, session))
@@ -179,9 +186,13 @@ class AgentRuntime:
             self.emit("build", "复制当前版本，准备隔离工作区", base.name)
             self.build = create_build(base)
             ctx = ToolContext(self.build, self.game_id, role="orchestrator")
+            ctx.command = command  # D4：本轮指令原文，供工具层判断换子指令
             ctx.spawn_hook = lambda tasks: self._spawn(tasks)
             ctx.validate_hook = lambda: self._validate(self.build, self._guess_game())
             ctx.finish_hook = lambda: self._finish(ctx, session)
+            # D1：闭包注入活局 state（ctx 本身不持有 session）。get_state 的
+            # live 模式据此读到活局真实 type，而非 initial 配置。
+            ctx.live_state_hook = lambda: _live_state_snapshot(session)
 
             meta = session.meta()
             changed = self.build.changed_files()
@@ -363,6 +374,12 @@ class AgentRuntime:
         goal = task.get("goal") or ""
         self.emit("worker", f"工人 {wid} 开始：{goal[:60]}")
         ctx = ToolContext(self.build, self.game_id, role="worker", allowed_files=files)
+        # D4：工人也要继承本轮指令，写引擎文件时给同样的强 warn。
+        ctx.command = self.command
+        # D1：工人可用 live 模式核对活局真值（与 orchestrator 同一份活局）。
+        _sess = getattr(self, "_session", None)
+        if _sess is not None:
+            ctx.live_state_hook = lambda: _live_state_snapshot(_sess)
         messages: List[Dict[str, Any]] = [
             # 工人用精简系统提示词（含引擎契约与自由度契约），不再吃全量主提示词：
             # 每个工人每次调用省 ~6K tokens，且独立稳定前缀仍可命中上下文缓存。
@@ -467,8 +484,16 @@ class AgentRuntime:
         # 发布前的期望类型分布：此刻 engine 还指向旧构建，用它做换子增量基线。
         # 必须在 promote()/hot_publish() 之前取，否则拿到的已经是新构建了。
         old_expected: Dict[str, int] = {}
+        # D2 客观 diff 的 before：旧构建的开局 state + 旧配置。
+        diff_before_state: Dict[str, Any] = {}
+        diff_before_configs: Dict[str, Any] = {}
         try:
-            old_expected = alive_type_counts(session.engine.new_state() or {})
+            diff_before_state = copy.deepcopy(session.engine.new_state() or {})
+            old_expected = alive_type_counts(diff_before_state)
+        except Exception:
+            pass
+        try:
+            diff_before_configs = copy.deepcopy(session.configs or {})
         except Exception:
             pass
 
@@ -479,6 +504,23 @@ class AgentRuntime:
                              layout_changed=layout_changed, emit=self.emit)
         self.summary = summary
         self.validation = self.validation or {}
+
+        # D2/D3：客观变更清单 —— 新构建开局 state/config 与发布前对比。
+        # 走的是构建配置口径（Agent 实际写了什么），与 summary 自述对账；
+        # 与下方 mismatch（活局是否体现）是两件事，互不干扰。
+        diff_after_state: Dict[str, Any] = {}
+        diff_after_configs: Dict[str, Any] = {}
+        try:
+            diff_after_state = copy.deepcopy(session.engine.new_state() or {})
+        except Exception:
+            pass
+        try:
+            diff_after_configs = copy.deepcopy(session.configs or {})
+        except Exception:
+            pass
+        self.objective_diff = compute_objective_diff(
+            diff_before_state, diff_after_state,
+            diff_before_configs, diff_after_configs)
 
         # 发布后自检：同一进程里热重载出来的行为必须与干净子进程里的自检一致。
         # 两种处置严格分开（用户铁律）：
@@ -534,6 +576,16 @@ class AgentRuntime:
                       "、".join(mismatch)
                       + " 新兵种未在活局体现（常见于该棋子已阵亡）；仅告警，不回滚")
 
+        # D2：客观 diff vs AI 自述对账 —— 只 warn，绝不回滚 / 抛错 / 中断 publish。
+        # 「summary 声称换象但客观无人变象」「客观误伤了炮但 summary 没提」都在此亮出。
+        try:
+            _note = summary_diff_mismatch(summary, self.objective_diff)
+            if _note:
+                self.emit("warn", "客观变更核对：" + _note + "（发布照常完成，以客观变更为准）",
+                          json.dumps(self.objective_diff, ensure_ascii=False)[:600])
+        except Exception:
+            pass  # 对账失败不影响发布，铁律优先
+
         self.emit("publish", "已发布新版本", summary)
         # 裁判文件被动过要在结果里亮出来，不允许静默
         touched_judge = [f for f in self.build.changed_files()
@@ -575,6 +627,177 @@ class AgentRuntime:
         a = c.get("args") or {}
         s = a.get("goal") or a.get("path") or a.get("name") or ""
         return str(s)[:120]
+
+
+# ── D2/D3：客观变更 diff（发布前后按 id 的 type/name + 关键规则配置） ──
+# 只做「客观事实 vs AI 自述」的核对与展示，绝不参与 dead/mismatch 的回滚判定。
+
+_PIECE_FIELDS = ("type", "name", "side", "is_alive", "position")
+_RULE_FIELDS = ("crossed_river", "sym")  # 换子常顺带改的关键规则字段
+
+
+def _index_pieces(state: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for p in ((state or {}).get("pieces") or []):
+        if isinstance(p, dict) and p.get("id"):
+            out[str(p["id"])] = p
+    return out
+
+
+def _config_piece_rules(configs: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """把 pieces_*.json 里每种棋子的关键规则字段摊平成 {type: {field: val}}。
+
+    覆盖 pieces / custom_pieces 两种写法；只取 crossed_river / sym 这类换子时
+    容易被顺手改坏、且玩家能感知的字段。
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    configs = configs or {}
+    for cfg_name in ("pieces_red", "pieces_black"):
+        cfg = configs.get(cfg_name) or {}
+        entries = []
+        if isinstance(cfg.get("pieces"), dict):
+            entries += [(str(k), v) for k, v in cfg["pieces"].items() if isinstance(v, dict)]
+        for cp in (cfg.get("custom_pieces") or []):
+            if isinstance(cp, dict) and cp.get("type"):
+                entries.append((str(cp["type"]), cp))
+        for ptype, entry in entries:
+            slot = out.setdefault(ptype, {})
+            for fld in _RULE_FIELDS:
+                if fld in entry:
+                    slot[fld] = entry[fld]
+    return out
+
+
+def compute_objective_diff(before_state: Optional[Dict[str, Any]],
+                           after_state: Optional[Dict[str, Any]],
+                           before_configs: Optional[Dict[str, Any]] = None,
+                           after_configs: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """客观棋子/规则变更清单。纯函数、可独立测试。
+
+    返回形如：
+      [{"id":"b_cannon_1","field":"type","from":"cannon","to":"soldier"},
+       {"id":"b_cannon_1","field":"name","from":"炮","to":"卒"},
+       {"id":"r_soldier_2","field":"presence","from":None,"to":"removed"},
+       {"scope":"rules","id":"horse","field":"crossed_river","from":False,"to":True}]
+    before_state 必须在 promote() 之前取（此刻 engine 还指向旧构建）。
+    """
+    diff: List[Dict[str, Any]] = []
+    old = _index_pieces(before_state)
+    new = _index_pieces(after_state)
+    for pid in sorted(set(old) | set(new)):
+        op, np = old.get(pid), new.get(pid)
+        if op is None:
+            diff.append({"id": pid, "field": "presence", "from": None, "to": "added"})
+            continue
+        if np is None:
+            diff.append({"id": pid, "field": "presence", "from": "present", "to": "removed"})
+            continue
+        for fld in _PIECE_FIELDS:
+            ov, nv = op.get(fld), np.get(fld)
+            if ov != nv:
+                diff.append({"id": pid, "field": fld, "from": ov, "to": nv})
+    if before_configs is not None or after_configs is not None:
+        old_r = _config_piece_rules(before_configs)
+        new_r = _config_piece_rules(after_configs)
+        for ptype in sorted(set(old_r) | set(new_r)):
+            orule, nrule = old_r.get(ptype, {}), new_r.get(ptype, {})
+            for fld in _RULE_FIELDS:
+                ov, nv = orule.get(fld), nrule.get(fld)
+                if fld in orule and fld in nrule and ov != nv:
+                    diff.append({"scope": "rules", "id": ptype, "field": fld,
+                                 "from": ov, "to": nv})
+    return diff
+
+
+# 兵种中文/英文别名 → 规范 type，用于把 summary 的「换象」与客观 diff 对账。
+_TYPE_ALIASES = {
+    "horse": ("horse", "马", "馬"),
+    "cannon": ("cannon", "炮", "砲"),
+    "chariot": ("chariot", "车", "車"),
+    "elephant": ("elephant", "象", "相"),
+    "advisor": ("advisor", "士", "仕"),
+    "soldier": ("soldier", "兵", "卒"),
+    "general": ("general", "将", "帅", "將", "帥"),
+    "king": ("general",),
+}
+
+
+# 「声称换子」必须有变化语境；否则「象棋改造完成」里的「象」会被误当成换象。
+_CHANGE_WORDS = ("换成", "改为", "改成", "换子", "换兵种", "改为", "换", "变", "→", "变为")
+
+
+def _claim_types(summary: str) -> set:
+    """summary 里**声称发生变化**的兵种（规范 type 集合）。
+
+    只有出现在变化词附近的兵种名才算数 —— 避免「象棋 / 将士 / 即将」这类
+    非换子语境里同形字造成的误报（否则几乎每条 summary 都会被判成换象）。
+    """
+    text = str(summary or "")
+    claimed: set = set()
+    for canon, aliases in _TYPE_ALIASES.items():
+        for a in aliases:
+            idx = 0
+            while True:
+                pos = text.find(a, idx)
+                if pos < 0:
+                    break
+                window = text[max(0, pos - 8): pos + len(a) + 8]
+                if any(cw in window for cw in _CHANGE_WORDS):
+                    claimed.add(canon)
+                    break
+                idx = pos + len(a)
+    return claimed
+
+
+def _diff_types(diff: List[Dict[str, Any]]) -> set:
+    """客观 diff 里真正发生 type/name 变化的兵种（规范 type 集合）。"""
+    out = set()
+    for d in diff or []:
+        if d.get("field") not in ("type", "name"):
+            continue
+        for raw in (d.get("from"), d.get("to")):
+            if not isinstance(raw, str):
+                continue
+            for canon, aliases in _TYPE_ALIASES.items():
+                if any(raw == a for a in aliases):
+                    out.add(canon)
+                    break
+    return out
+
+
+def summary_diff_mismatch(summary: str, diff: List[Dict[str, Any]]) -> Optional[str]:
+    """AI 自述与客观 diff 的偏差描述；无偏差返回 None。只用于 warn，不拦截。"""
+    claimed = _claim_types(summary)
+    actual = _diff_types(diff)
+    # 没有换子声明也没有客观换子 → 无可对账，别误报
+    if not claimed and not actual:
+        return None
+    ghost = sorted(claimed - actual)   # 声称换了，客观没发生
+    silent = sorted(actual - claimed)  # 客观换了，summary 没提（疑似误伤）
+    if not ghost and not silent:
+        return None
+    zh = {"horse": "马", "cannon": "炮", "chariot": "车", "elephant": "象",
+          "advisor": "士", "soldier": "兵/卒", "general": "将/帅"}
+    bits = []
+    if ghost:
+        bits.append("summary 声称换了「" + "、".join(zh.get(t, t) for t in ghost)
+                    + "」但客观 diff 无此变化")
+    if silent:
+        bits.append("客观 diff 有「" + "、".join(zh.get(t, t) for t in silent)
+                    + "」的变化但 summary 未提（疑似误伤）")
+    return "；".join(bits)
+
+
+def _live_state_snapshot(session) -> Dict[str, Any]:
+    """取当前活局 state 的深拷贝，供 agent.tools.get_state 的 live 模式读取。
+
+    只做只读快照，绝不改动 session.state；深拷贝避免工具侧误写污染活局。
+    失败时返回空 dict，由工具侧回退到磁盘权威 state。
+    """
+    try:
+        return copy.deepcopy(session.state) or {}
+    except Exception:
+        return {}
 
 
 def _opening_sig(session) -> Dict[str, int]:
