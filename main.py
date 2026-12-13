@@ -50,6 +50,42 @@ app.add_middleware(
     allow_methods=["*"], allow_headers=["*"],
 )
 
+# ── 通用扩展点 H1：外部插件加载器（零缓存语义）────────────────────
+# CHESS_CACHE_PLUGIN 为空/unset 时本段直接跳过：不 import、不注册任何路由，
+# 行为与未加此段逐字节等价。插件（部署侧外挂，不入库）自行 install(app, paths, get_ip)。
+
+def _extension_client_ip(request):
+    """通用来源 IP 解析（供外部插件做每 IP 一票等用途，零缓存语义）。
+    优先级：X-Real-IP（反代 realip 净化后写入）> X-Forwarded-For 首段 > client.host。
+    若未配置反代 realip，XFF 可被伪造——插件侧投票应部署在净化后的反代之后。
+    """
+    xri = (request.headers.get("x-real-ip") or "").strip()
+    if xri:
+        return xri.split(",")[0].strip()
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else ""
+
+
+_CACHE_PLUGIN = None
+try:
+    _plugin_mod = os.environ.get("CHESS_CACHE_PLUGIN", "").strip()
+    if _plugin_mod:
+        import importlib
+        _pool_root = os.environ.get(
+            "CHESS_CACHE_POOL", str(APP_ROOT / "cache_pool"))
+        if _pool_root not in sys.path:
+            sys.path.insert(0, _pool_root)
+        mod = importlib.import_module(_plugin_mod)
+        try:
+            _CACHE_PLUGIN = mod.install(app, paths, get_ip=_extension_client_ip)
+        except TypeError:  # 兼容只接受 install(app, paths) 的旧插件
+            _CACHE_PLUGIN = mod.install(app, paths)
+        print(f"[main] cache plugin installed: {_plugin_mod}", flush=True)
+except Exception as _e:  # 插件加载失败绝不影响主服务启动
+    print(f"[main] cache plugin load skipped: {type(_e).__name__}: {_e}", flush=True)
+
 
 def _now_iso() -> str:
     from datetime import datetime

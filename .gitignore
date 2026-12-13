@@ -44,3 +44,14 @@ env/
 dist/
 *.tar.gz
 *.zip
+
+# ═══════════════════════════════════════════════════════════
+# 生产端缓存外挂：实现代码与缓存池数据，均不入库
+# 通用 hook 点（main.py / agent/runtime.py / static/app.js）正常入库，
+# 缓存业务与数据只存在于本地 cache_pool/ 与服务器 /opt/chess-demo/cache_pool/。
+# ═══════════════════════════════════════════════════════════
+cache_pool/
+cache_pool*/
+*.cache-manifest
+*.cache-blob
+cache_*.log

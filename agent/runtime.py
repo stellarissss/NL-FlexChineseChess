@@ -130,6 +130,24 @@ class AgentRuntime:
         # D2/D3：本次发布的客观变更清单（按 id 的 type/name 等字段变化 + 规则配置）。
         # 只用于告警与展示，绝不参与回滚/中断判定。
         self.objective_diff: List[Dict[str, Any]] = []
+        # 通用扩展点 H8：外部插件注入的 hook 对象（零缓存语义）。
+        # 未注入时为 None：_fire_hook 走常量返回路径，不 await、不建 task、不记日志。
+        self.cache_hooks = None
+
+    # ── 通用扩展点：hook 转发（空跑走常量路径） ──
+    # 布尔型 hook（should_abort/suppress_publish）无插件返回 False；
+    # 数据型 hook（status_extra/on_start/on_published）无插件返回 None。
+    async def _fire_hook(self, name: str, *a, **kw):
+        h = getattr(self, "cache_hooks", None)
+        if h is None:
+            return False if name in ("should_abort", "suppress_publish") else None
+        fn = getattr(h, name, None)
+        if fn is None:
+            return False if name in ("should_abort", "suppress_publish") else None
+        r = fn(*a, **kw)
+        if asyncio.iscoroutine(r):
+            r = await r
+        return r
 
     # ── 事件 ──
     def emit(self, kind: str, text: str, detail: str = ""):
@@ -148,7 +166,7 @@ class AgentRuntime:
         now = time.time()
         elapsed = (now - self.started_at) if self.started_at else 0
         remaining = max(0, HARD_BUDGET - elapsed) if self.state == "running" else 0
-        return {
+        d = {
             "state": self.state,
             "job_id": self.job_id,
             "phase": self.phase,
@@ -164,6 +182,17 @@ class AgentRuntime:
             "events": [e for e in self.events if e["seq"] > since],
             "token": METER.snapshot(),
         }
+        # H5：外部插件可合并通用字段（cache_hit/replay_kind/replay_ms/reply 等）。
+        # 无插件时 cache_hooks 为 None，不读取、不改变任何字段。
+        h = getattr(self, "cache_hooks", None)
+        if h is not None:
+            try:
+                extra = h.status_extra()
+                if isinstance(extra, dict):
+                    d.update(extra)
+            except Exception:
+                pass
+        return d
 
     def recent_logs(self, count: int = 20) -> List[Dict[str, Any]]:
         return self.logs[-count:]
@@ -230,6 +259,8 @@ class AgentRuntime:
         self.emit("start", f"收到指令：{command}")
 
         self.task = asyncio.create_task(self._run(command, session))
+        # H2：插件在此并行启动缓存检索 task（不 await、不与主循环互等）。
+        await self._fire_hook("on_start", command, session)
         return {"success": True, "type": "started", "job_id": self.job_id,
                 "budget": HARD_BUDGET}
 
@@ -283,6 +314,11 @@ class AgentRuntime:
                 if step == 0 and FIRST_TURN_THINK:
                     self.emit("info", "正在理解指令 · 语义消歧与后果预演（首轮深度思考）")
                 msg = await self._chat(messages, "主理人", first=(step == 0))
+                # H3a：缓存命中只在「当前 LLM 调用完成」之后检查；命中即停，
+                # 不再发起下一次调用、不 apply 本轮任何工具改动。
+                if await self._fire_hook("should_abort"):
+                    ctx.finished = True
+                    break
                 calls = CLIENT.parse_tool_calls(msg)
                 _am: Dict[str, Any] = {
                     "role": "assistant",
@@ -324,6 +360,11 @@ class AgentRuntime:
                         self.emit("tool", self._label(c), self._snippet(c))
                         r = await self._run_tool(ctx, c)
                         messages.append({"role": "tool", "tool_call_id": c["id"], "content": r})
+                        # H3b：串行写工具链中同样检查命中，连工具链一起停，
+                        # 保证缓存交付与 Agent 中间产物不竞态。
+                        if await self._fire_hook("should_abort"):
+                            ctx.finished = True
+                            break
                         if ctx.finished:
                             break
 
@@ -341,6 +382,10 @@ class AgentRuntime:
                                      "停止继续探索。现在就动手：用 spawn_workers 并行派工，"
                                      "或直接 write_file 写文件。契约已在系统说明里，不需要再读。"})
 
+            # H3/H4：缓存命中接管本次交付 —— 状态/事件/summary 由插件写入，
+            # Agent 主循环直接让出，不 emit done、不改 state（防覆盖缓存交付态）。
+            if await self._fire_hook("cache_takeover"):
+                return
             if not ctx.finished:
                 over_time = time.time() > self.deadline - RESERVE_FOR_DELIVERY
                 if over_time:
@@ -507,6 +552,9 @@ class AgentRuntime:
         return res
 
     async def _finish(self, ctx: ToolContext, session) -> str:
+        # H4：缓存已接管交付时抑制 Agent 自行 promote/hot_publish，杜绝双发布竞态
+        if await self._fire_hook("suppress_publish"):
+            return "OK 已由缓存交付"
         if ctx.target_game:
             if not (self.build.root / "games" / ctx.target_game / "engine.py").exists():
                 ctx.finished = False
@@ -531,6 +579,9 @@ class AgentRuntime:
         return "OK 已发布，页面将自动刷新"
 
     async def _publish(self, session, summary: str):
+        # H4：双保险 —— 即使命中前 LLM 已调用 finish，也不在此 promote
+        if await self._fire_hook("suppress_publish"):
+            return
         need_restart = False
         try:
             need_restart = self.build.needs_restart()
@@ -657,6 +708,14 @@ class AgentRuntime:
             pass  # 对账失败不影响发布，铁律优先
 
         self.emit("publish", "已发布新版本", summary)
+        # H7：正常交付成功后，插件后台异步写缓存（不 await、不阻塞玩家收尾）。
+        # 传入 command / 变更文件快照 / build，插件自行读发布后文件完整内容。
+        try:
+            await self._fire_hook("on_published", self.command,
+                                  list(self.build.changed_files()), self.build,
+                                  self.summary)
+        except Exception:
+            pass
         # 裁判文件被动过要在结果里亮出来，不允许静默
         touched_judge = [f for f in self.build.changed_files()
                          if f.startswith("tools/")]
