@@ -1,0 +1,289 @@
+{
+  "_schema": "v3.0",
+  "meta": {
+    "name": "无限制象棋",
+    "description": "标准中国象棋 · v3 单文件 SSOT：走法/胜负/回合/机制/效果/AI 全在此声明，改 JSON 即改玩法",
+    "version": "3.0.0"
+  },
+  "board": {
+    "size": [9, 10],
+    "river": {
+      "enabled": true,
+      "between_rows": [4, 5],
+      "text": "楚 河  漢 界"
+    },
+    "palaces": {
+      "red": { "rect": [[3, 7], [5, 9]] },
+      "black": { "rect": [[3, 0], [5, 2]] }
+    },
+    "regions": {
+      "palace_red": { "rect": [[3, 7], [5, 9]] },
+      "palace_black": { "rect": [[3, 0], [5, 2]] },
+      "red_half": { "rows": [5, 9] },
+      "black_half": { "rows": [0, 4] },
+      "river": { "rows": [4, 5] },
+      "col_4": { "cols": [4] }
+    },
+    "appearance": {
+      "background_color": "#f0d9b5",
+      "line_color": "#5c3a1e",
+      "palace_line_color": null,
+      "grid": {
+        "line_thickness": 0.03,
+        "show_horizontal": true,
+        "show_vertical": true,
+        "river_gap": true
+      },
+      "palace": {
+        "enabled": true,
+        "show_diagonals": true,
+        "line_thickness": 0.03
+      },
+      "river": {
+        "enabled": true,
+        "text": "楚 河          漢 界",
+        "text_size": 0.5,
+        "gap_ratio": 1.0
+      },
+      "layout": {
+        "viewbox_padding_left": 0.444,
+        "viewbox_padding_right": 0.444,
+        "viewbox_padding_top": 0.5,
+        "viewbox_padding_bottom": 0.5,
+        "board_size": "90vmin"
+      },
+      "decorations": {
+        "border": { "enabled": false, "thickness": 0.1, "color": null },
+        "custom_lines": [],
+        "background_pattern": null
+      }
+    }
+  },
+  "pieces": {
+    "general": {
+      "labels": { "red": "帥", "black": "將" },
+      "attributes": { "is_king": true },
+      "moves": [
+        {
+          "move.jump": {
+            "to": [0, 1],
+            "land": "any",
+            "sym": "rotate4",
+            "when": [
+              { "cond.in_region": { "pos": "$dest", "region": "$palace" } }
+            ]
+          }
+        }
+      ]
+    },
+    "advisor": {
+      "labels": { "red": "仕", "black": "士" },
+      "moves": [
+        {
+          "move.jump": {
+            "to": [1, 1],
+            "land": "any",
+            "sym": "rotate4",
+            "when": [
+              { "cond.in_region": { "pos": "$dest", "region": "$palace" } }
+            ]
+          }
+        }
+      ]
+    },
+    "elephant": {
+      "labels": { "red": "相", "black": "象" },
+      "moves": [
+        {
+          "move.jump": {
+            "to": [2, 2],
+            "block": [[1, 1]],
+            "land": "any",
+            "sym": "rotate4",
+            "when": [
+              {
+                "cond.not": {
+                  "conditions": [
+                    { "cond.crossed_river": { "pos": "$dest" } }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "horse": {
+      "labels": { "red": "馬", "black": "馬" },
+      "moves": [
+        {
+          "move.jump": {
+            "to": [1, 2],
+            "block": [[0, 1]],
+            "land": "any",
+            "sym": "rotate4_mirror"
+          }
+        }
+      ]
+    },
+    "chariot": {
+      "labels": { "red": "車", "black": "車" },
+      "moves": [
+        {
+          "move.ray": {
+            "dir": [1, 0],
+            "max": -1,
+            "screens": 0,
+            "land": "any",
+            "sym": "rotate4"
+          }
+        }
+      ]
+    },
+    "cannon": {
+      "labels": { "red": "炮", "black": "砲" },
+      "moves": [
+        {
+          "move.ray": {
+            "dir": [1, 0],
+            "max": -1,
+            "screens": 0,
+            "land": "empty",
+            "sym": "rotate4"
+          }
+        },
+        {
+          "move.ray": {
+            "dir": [1, 0],
+            "max": -1,
+            "screens": 1,
+            "land": "enemy",
+            "sym": "rotate4"
+          }
+        }
+      ]
+    },
+    "soldier": {
+      "labels": { "red": "兵", "black": "卒" },
+      "moves": [
+        { "move.forward": { "steps": 1 } },
+        {
+          "move.jump": {
+            "to": [1, 0],
+            "land": "any",
+            "sym": "mirror_x",
+            "when": [
+              { "cond.crossed_river": { "pos": "$self" } }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "setup": {
+    "pieces": [
+      { "id": "b_chariot_1", "type": "chariot", "side": "black", "position": [0, 0] },
+      { "id": "b_horse_1", "type": "horse", "side": "black", "position": [1, 0] },
+      { "id": "b_elephant_1", "type": "elephant", "side": "black", "position": [2, 0] },
+      { "id": "b_advisor_1", "type": "advisor", "side": "black", "position": [3, 0] },
+      { "id": "b_general", "type": "general", "side": "black", "position": [4, 0] },
+      { "id": "b_advisor_2", "type": "advisor", "side": "black", "position": [5, 0] },
+      { "id": "b_elephant_2", "type": "elephant", "side": "black", "position": [6, 0] },
+      { "id": "b_horse_2", "type": "horse", "side": "black", "position": [7, 0] },
+      { "id": "b_chariot_2", "type": "chariot", "side": "black", "position": [8, 0] },
+      { "id": "b_cannon_1", "type": "cannon", "side": "black", "position": [1, 2] },
+      { "id": "b_cannon_2", "type": "cannon", "side": "black", "position": [7, 2] },
+      { "id": "b_soldier_1", "type": "soldier", "side": "black", "position": [0, 3] },
+      { "id": "b_soldier_2", "type": "soldier", "side": "black", "position": [2, 3] },
+      { "id": "b_soldier_3", "type": "soldier", "side": "black", "position": [4, 3] },
+      { "id": "b_soldier_4", "type": "soldier", "side": "black", "position": [6, 3] },
+      { "id": "b_soldier_5", "type": "soldier", "side": "black", "position": [8, 3] },
+      { "id": "r_chariot_1", "type": "chariot", "side": "red", "position": [0, 9] },
+      { "id": "r_horse_1", "type": "horse", "side": "red", "position": [1, 9] },
+      { "id": "r_elephant_1", "type": "elephant", "side": "red", "position": [2, 9] },
+      { "id": "r_advisor_1", "type": "advisor", "side": "red", "position": [3, 9] },
+      { "id": "r_general", "type": "general", "side": "red", "position": [4, 9] },
+      { "id": "r_advisor_2", "type": "advisor", "side": "red", "position": [5, 9] },
+      { "id": "r_elephant_2", "type": "elephant", "side": "red", "position": [6, 9] },
+      { "id": "r_horse_2", "type": "horse", "side": "red", "position": [7, 9] },
+      { "id": "r_chariot_2", "type": "chariot", "side": "red", "position": [8, 9] },
+      { "id": "r_cannon_1", "type": "cannon", "side": "red", "position": [1, 7] },
+      { "id": "r_cannon_2", "type": "cannon", "side": "red", "position": [7, 7] },
+      { "id": "r_soldier_1", "type": "soldier", "side": "red", "position": [0, 6] },
+      { "id": "r_soldier_2", "type": "soldier", "side": "red", "position": [2, 6] },
+      { "id": "r_soldier_3", "type": "soldier", "side": "red", "position": [4, 6] },
+      { "id": "r_soldier_4", "type": "soldier", "side": "red", "position": [6, 6] },
+      { "id": "r_soldier_5", "type": "soldier", "side": "red", "position": [8, 6] }
+    ]
+  },
+  "turn": {
+    "order": ["red", "black"],
+    "first": "red",
+    "action_points": {
+      "per_turn": 1,
+      "random": null,
+      "allow_zero": false
+    },
+    "rules": [
+      { "turn.alternating": { "order": ["red", "black"], "first": "red" } },
+      { "turn.action_points": { "per_turn": 1, "random": null, "allow_zero": false } }
+    ]
+  },
+  "goal": {
+    "win": [
+      {
+        "id": "general_captured",
+        "display": "吃掉对方将帅",
+        "priority": 2,
+        "for": "$side",
+        "achieve": {
+          "pattern": "eliminate",
+          "select": {
+            "select": "pieces",
+            "where": [ { "cond.is_type": { "type": "general" } } ]
+          },
+          "of_side": "$opponent"
+        }
+      },
+      {
+        "id": "checkmate",
+        "display": "将死对方",
+        "priority": 1,
+        "for": "$side",
+        "achieve": { "pattern": "checkmate", "side": "$opponent" }
+      },
+      {
+        "id": "stalemate",
+        "display": "困毙对方",
+        "priority": 3,
+        "for": "$side",
+        "achieve": { "pattern": "stalemate", "side": "$opponent" }
+      }
+    ],
+    "lose": [],
+    "draw": []
+  },
+  "mechanisms": [
+    { "id": "self_check_guard", "kind": "mech.self_check_guard", "enabled": false },
+    { "id": "flying_general", "kind": "mech.flying_general", "enabled": true }
+  ],
+  "effects": [],
+  "ai": {
+    "difficulty": "medium",
+    "human_side": "red",
+    "levels": {
+      "easy": { "depth": 2, "randomness": 0.3 },
+      "medium": { "depth": 3, "randomness": 0.1 },
+      "hard": { "depth": 4, "randomness": 0.0 }
+    },
+    "personality": {
+      "type": "normal",
+      "aggressiveness": 0.5,
+      "conservatism": 0.5,
+      "randomness_override": null,
+      "depth_override": null,
+      "value_biases": {},
+      "custom_prompt": null
+    }
+  }
+}

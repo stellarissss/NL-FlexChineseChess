@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from agent import prompts
 from agent.llm import CLIENT, LLMError
-from agent.tools import TOOLS, ToolContext, dispatch
+from agent.tools import TOOLS, FastPathState, ToolContext, dispatch, is_fast_path
 from agent.validate import (alive_type_counts, classify_validation_errors,
                             live_type_mismatch, run_validation)
 from agent.workspace import (CORE_ITEMS, Build, create_build, gc, promote,
@@ -38,7 +38,10 @@ MAX_ORCH_STEPS = 80          # 步数护栏：历史实测时间预算才是真�
 MAX_WORKER_STEPS = 12
 MAX_WORKERS = 4
 
-READ_ONLY_TOOLS = {"list_files", "read_file", "grep", "get_state"}
+# v3：get_rules_section / list_primitives 为纯读工具，可并发；
+# compile_rules 会写 ctx.last_compile_ok（门禁态），保持串行，不并入此集合。
+READ_ONLY_TOOLS = {"list_files", "read_file", "grep", "get_state",
+                   "get_rules_section", "list_primitives"}
 
 RESULT_FILE = paths.RUNTIME_DIR / "last_job.json"
 
@@ -130,24 +133,6 @@ class AgentRuntime:
         # D2/D3：本次发布的客观变更清单（按 id 的 type/name 等字段变化 + 规则配置）。
         # 只用于告警与展示，绝不参与回滚/中断判定。
         self.objective_diff: List[Dict[str, Any]] = []
-        # 通用扩展点 H8：外部插件注入的 hook 对象（零缓存语义）。
-        # 未注入时为 None：_fire_hook 走常量返回路径，不 await、不建 task、不记日志。
-        self.cache_hooks = None
-
-    # ── 通用扩展点：hook 转发（空跑走常量路径） ──
-    # 布尔型 hook（should_abort/suppress_publish）无插件返回 False；
-    # 数据型 hook（status_extra/on_start/on_published）无插件返回 None。
-    async def _fire_hook(self, name: str, *a, **kw):
-        h = getattr(self, "cache_hooks", None)
-        if h is None:
-            return False if name in ("should_abort", "suppress_publish") else None
-        fn = getattr(h, name, None)
-        if fn is None:
-            return False if name in ("should_abort", "suppress_publish") else None
-        r = fn(*a, **kw)
-        if asyncio.iscoroutine(r):
-            r = await r
-        return r
 
     # ── 事件 ──
     def emit(self, kind: str, text: str, detail: str = ""):
@@ -182,16 +167,6 @@ class AgentRuntime:
             "events": [e for e in self.events if e["seq"] > since],
             "token": METER.snapshot(),
         }
-        # H5：外部插件可合并通用字段（cache_hit/replay_kind/replay_ms/reply 等）。
-        # 无插件时 cache_hooks 为 None，不读取、不改变任何字段。
-        h = getattr(self, "cache_hooks", None)
-        if h is not None:
-            try:
-                extra = h.status_extra()
-                if isinstance(extra, dict):
-                    d.update(extra)
-            except Exception:
-                pass
         return d
 
     def recent_logs(self, count: int = 20) -> List[Dict[str, Any]]:
@@ -259,8 +234,6 @@ class AgentRuntime:
         self.emit("start", f"收到指令：{command}")
 
         self.task = asyncio.create_task(self._run(command, session))
-        # H2：插件在此并行启动缓存检索 task（不 await、不与主循环互等）。
-        await self._fire_hook("on_start", command, session)
         return {"success": True, "type": "started", "job_id": self.job_id,
                 "budget": HARD_BUDGET}
 
@@ -277,7 +250,11 @@ class AgentRuntime:
             base = session.build_dir
             self.emit("build", "复制当前版本，准备隔离工作区", base.name)
             self.build = create_build(base)
-            ctx = ToolContext(self.build, self.game_id, role="orchestrator")
+            # V3-06：主理人与所有工人共享同一份快速通道资格，工人写 .py /
+            # 新字段同样会取消本轮资格，防止「主理人只做 replace」假阳性。
+            self._fast_state = FastPathState()
+            ctx = ToolContext(self.build, self.game_id, role="orchestrator",
+                              fast_state=self._fast_state)
             ctx.command = command  # D4：本轮指令原文，供工具层判断换子指令
             ctx.spawn_hook = lambda tasks: self._spawn(tasks)
             ctx.validate_hook = lambda: self._validate(self.build, self._guess_game())
@@ -314,11 +291,6 @@ class AgentRuntime:
                 if step == 0 and FIRST_TURN_THINK:
                     self.emit("info", "正在理解指令 · 语义消歧与后果预演（首轮深度思考）")
                 msg = await self._chat(messages, "主理人", first=(step == 0))
-                # H3a：缓存命中只在「当前 LLM 调用完成」之后检查；命中即停，
-                # 不再发起下一次调用、不 apply 本轮任何工具改动。
-                if await self._fire_hook("should_abort"):
-                    ctx.finished = True
-                    break
                 calls = CLIENT.parse_tool_calls(msg)
                 _am: Dict[str, Any] = {
                     "role": "assistant",
@@ -360,11 +332,6 @@ class AgentRuntime:
                         self.emit("tool", self._label(c), self._snippet(c))
                         r = await self._run_tool(ctx, c)
                         messages.append({"role": "tool", "tool_call_id": c["id"], "content": r})
-                        # H3b：串行写工具链中同样检查命中，连工具链一起停，
-                        # 保证缓存交付与 Agent 中间产物不竞态。
-                        if await self._fire_hook("should_abort"):
-                            ctx.finished = True
-                            break
                         if ctx.finished:
                             break
 
@@ -382,10 +349,6 @@ class AgentRuntime:
                                      "停止继续探索。现在就动手：用 spawn_workers 并行派工，"
                                      "或直接 write_file 写文件。契约已在系统说明里，不需要再读。"})
 
-            # H3/H4：缓存命中接管本次交付 —— 状态/事件/summary 由插件写入，
-            # Agent 主循环直接让出，不 emit done、不改 state（防覆盖缓存交付态）。
-            if await self._fire_hook("cache_takeover"):
-                return
             if not ctx.finished:
                 over_time = time.time() > self.deadline - RESERVE_FOR_DELIVERY
                 if over_time:
@@ -488,7 +451,8 @@ class AgentRuntime:
         files = task.get("files") or []
         goal = task.get("goal") or ""
         self.emit("worker", f"工人 {wid} 开始：{goal[:60]}")
-        ctx = ToolContext(self.build, self.game_id, role="worker", allowed_files=files)
+        ctx = ToolContext(self.build, self.game_id, role="worker", allowed_files=files,
+                          fast_state=getattr(self, "_fast_state", None))
         # D4：工人也要继承本轮指令，写引擎文件时给同样的强 warn。
         ctx.command = self.command
         # D1：工人可用 live 模式核对活局真值（与 orchestrator 同一份活局）。
@@ -552,15 +516,21 @@ class AgentRuntime:
         return res
 
     async def _finish(self, ctx: ToolContext, session) -> str:
-        # H4：缓存已接管交付时抑制 Agent 自行 promote/hot_publish，杜绝双发布竞态
-        if await self._fire_hook("suppress_publish"):
-            return "OK 已由缓存交付"
+        # V3-06：换棋种永远走全量校验（即便本轮 patch 全是已有字段值替换）。
+        fast = is_fast_path(ctx) and not (ctx.target_game and ctx.target_game != ctx.game_id)
         if ctx.target_game:
             if not (self.build.root / "games" / ctx.target_game / "engine.py").exists():
                 ctx.finished = False
                 return f"ERROR: 棋种 {ctx.target_game} 不存在（缺少 games/{ctx.target_game}/engine.py）"
             self.game_id = ctx.target_game
-        res = await self._validate(self.build, self.game_id)
+        if fast:
+            # 编译门禁已在 compile_rules / tools.finish 守过（last_compile_ok is True）；
+            # 这里只省掉慢速 deep validate（check_python/configs/engine/http 等），
+            # 绝不省编译。空 stats 对 _publish 安全：它全程用 stats.get(...)。
+            res = {"ok": True, "stats": {}, "errors": [], "warnings": []}
+            self.validation = res
+        else:
+            res = await self._validate(self.build, self.game_id)
         if not res.get("ok"):
             ctx.finished = False
             env_errs, build_errs = classify_validation_errors(res.get("errors") or [])
@@ -576,12 +546,10 @@ class AgentRuntime:
         except PublishError as e:
             ctx.finished = False
             return f"FAILED: {e}"
-        return "OK 已发布，页面将自动刷新"
+        return ("OK 已发布（快速通道：仅字段值替换，跳过全量校验）" if fast
+                else "OK 已发布，页面将自动刷新")
 
     async def _publish(self, session, summary: str):
-        # H4：双保险 —— 即使命中前 LLM 已调用 finish，也不在此 promote
-        if await self._fire_hook("suppress_publish"):
-            return
         need_restart = False
         try:
             need_restart = self.build.needs_restart()
@@ -708,14 +676,6 @@ class AgentRuntime:
             pass  # 对账失败不影响发布，铁律优先
 
         self.emit("publish", "已发布新版本", summary)
-        # H7：正常交付成功后，插件后台异步写缓存（不 await、不阻塞玩家收尾）。
-        # 传入 command / 变更文件快照 / build，插件自行读发布后文件完整内容。
-        try:
-            await self._fire_hook("on_published", self.command,
-                                  list(self.build.changed_files()), self.build,
-                                  self.summary)
-        except Exception:
-            pass
         # 裁判文件被动过要在结果里亮出来，不允许静默
         touched_judge = [f for f in self.build.changed_files()
                          if f.startswith("tools/")]

@@ -192,7 +192,7 @@ class XiangqiBoard extends HTMLElement {
         </div>
 
         <header class="header">
-            <h1 id="game-title">无限制象棋<span class="version-badge" title="AI Agent 驱动版"><b>v2.1</b>&nbsp;beta</span></h1>
+            <h1 id="game-title">无限制象棋<span class="version-badge" title="AI Agent 驱动版"><b>v3.0</b></span></h1>
             <div class="header-actions">
                 <span id="turn-indicator">红方回合</span>
                 <button id="btn-settings" class="btn-icon" title="设置">⚙</button>
@@ -2605,7 +2605,7 @@ class XiangqiBoard extends HTMLElement {
     animation: objectiveAchieved 0.6s ease;
 }
 
-/* ── v2.1 · 版本徽标（融入标题版式，无框） ── */
+/* ── v3.0 · 版本徽标（融入标题版式，无框） ── */
 .version-badge {
     margin-left: 13px;
     font-family: 'Playfair Display', Georgia, serif;
@@ -2660,24 +2660,6 @@ class XiangqiBoard extends HTMLElement {
     transform: translateZ(0);
 }
 .agent-progress-fill.done { background: var(--success); }
-.agent-progress-fill.cache-hit {
-    background: linear-gradient(90deg, #f5b642, #ffd76a);
-    box-shadow: 0 0 12px rgba(245, 182, 66, 0.75);
-    transition: width 0.6s cubic-bezier(0.22, 1, 0.36, 1);
-}
-.cache-hit-badge {
-    display: inline-flex; align-items: center; gap: 4px;
-    margin-left: 6px; padding: 1px 7px; border-radius: 10px;
-    font-size: 11px; font-weight: 600; letter-spacing: 0.02em;
-    color: #7a4a06; background: linear-gradient(90deg, #ffe6a8, #ffd15c);
-    box-shadow: 0 1px 4px rgba(245, 182, 66, 0.4);
-    animation: cache-badge-pop 0.35s ease both;
-}
-@keyframes cache-badge-pop {
-    0% { transform: scale(0.6); opacity: 0; }
-    70% { transform: scale(1.12); opacity: 1; }
-    100% { transform: scale(1); opacity: 1; }
-}
 .agent-steps {
     margin-top: 14px;
     max-height: 190px;
@@ -3205,14 +3187,10 @@ class XiangqiBoard extends HTMLElement {
                 const result = await this._pollAgent(st.job_id);
                 this.hideThinking();
                 if (result && result.state === 'done') {
-                    if (result.cache_hit) {
-                        await this._playCacheHit(result);
-                    } else {
-                        this.addMessage(`✅ ${result.summary || '改造完成'}`, 'success');
-                        this.addObjectiveDiff(result); // D3
-                        await this.sleep(700);
-                        await this.softReload();
-                    }
+                    this.addMessage(`✅ ${result.summary || '改造完成'}`, 'success');
+                    this.addObjectiveDiff(result); // D3
+                    await this.sleep(700);
+                    await this.softReload();
                 } else if (result && result.state === 'cancelled') {
                     this.addMessage('已取消本次改造，游戏保持原样。', 'info');
                 } else {
@@ -3224,20 +3202,12 @@ class XiangqiBoard extends HTMLElement {
             if (st.state === 'done' && st.summary && st.finished_at) {
                 const finishedAgo = Date.now() / 1000 - st.finished_at;
                 if (finishedAgo >= 0 && finishedAgo < 120) {
-                    if (st.cache_hit) {
-                        await this._playCacheHit(st);
-                    } else {
-                        this.addMessage(`✅ ${st.summary}`, 'success');
-                        this.addObjectiveDiff(st); // D3
-                    }
+                    this.addMessage(`✅ ${st.summary}`, 'success');
+                    this.addObjectiveDiff(st); // D3
                     if (st.finished_at * 1000 > this._bootTs - 1500) {
                         // 改造在本页加载前后几秒内才发布：就地应用，别让玩家停在旧版本上
-                        if (st.cache_hit && st.replay_kind === 'chat') {
-                            // 闲聊命中不 reload、不动文件
-                        } else {
-                            await this.sleep(st.cache_hit ? 300 : 900);
-                            await this.softReload();
-                        }
+                        await this.sleep(900);
+                        await this.softReload();
                     }
                 }
             }
@@ -4694,17 +4664,12 @@ class XiangqiBoard extends HTMLElement {
                 result && result.state === 'done' ? 'done' :
                 result && result.state === 'cancelled' ? 'cancelled' : 'failed');
             if (result && result.state === 'done') {
-                if (result.cache_hit) {
-                    // 缓存命中：闪电徽章 + 快速进度条 + 分流（文件类 softReload / 闲聊类只显示文本）
-                    await this._playCacheHit(result);
-                } else {
-                    const summary = result.summary || '改造完成';
-                    this.addMessage(`✅ ${summary}`, 'success');
-                    this.addObjectiveDiff(result); // D3：AI 自述下方列出客观变更
-                    await this.sleep(700);
-                    // 就地应用改造结果；整页 reload 在移动端会退回加载界面且体验割裂
-                    await this.softReload();
-                }
+                const summary = result.summary || '改造完成';
+                this.addMessage(`✅ ${summary}`, 'success');
+                this.addObjectiveDiff(result); // D3：AI 自述下方列出客观变更
+                await this.sleep(700);
+                // 就地应用改造结果；整页 reload 在移动端会退回加载界面且体验割裂
+                await this.softReload();
             } else if (result && result.state === 'cancelled') {
                 this.addMessage('已取消本次改造，游戏保持原样。', 'info');
             } else {
@@ -4885,15 +4850,8 @@ class XiangqiBoard extends HTMLElement {
                     const fill = this.shadowRoot.getElementById('agent-progress-fill');
                     if (fill) {
                         if (st.state === 'done') {
-                            if (st.cache_hit) {
-                                // 命中态：600ms 快速冲满 + 闪电渐变样式
-                                fill.classList.add('cache-hit');
-                                fill.style.transition = 'width 0.6s cubic-bezier(0.22, 1, 0.36, 1)';
-                                fill.style.width = '100%';
-                            } else {
-                                fill.style.width = '100%';
-                                fill.classList.add('done');
-                            }
+                            fill.style.width = '100%';
+                            fill.classList.add('done');
                         }
                         this._stopAgentTimer();
                     }
@@ -4906,36 +4864,6 @@ class XiangqiBoard extends HTMLElement {
             await this.sleep(650);
         }
         return last;
-    }
-
-    /* 缓存命中交付：闪电徽章 + 快速进度条 + 按 replay_kind 分流。
-       file 类就地 softReload 应用缓存写入的文件；chat 类只显示缓存回复，
-       不 reload、不动任何文件。UI 只读通用字段，不含缓存算法语义。 */
-    async _playCacheHit(st) {
-        const kind = st.replay_kind || 'file';
-        const ms = Math.max(0, Math.round(Number(st.replay_ms) || 0));
-        const badge = document.createElement('span');
-        badge.className = 'cache-hit-badge';
-        badge.textContent = `⚡ 经验库 · ${ms}ms`;
-        // 把徽章挂到当前阶段文字旁；找不到容器时退化为消息提示
-        const stageEl = this.shadowRoot.getElementById('thinking-stage');
-        if (stageEl && stageEl.parentElement) {
-            stageEl.parentElement.appendChild(badge);
-            setTimeout(() => badge.remove(), 3200);
-        }
-        const summary = st.summary || '已从经验库加载，秒速生效';
-        this.addMessage(`⚡ ${summary}`, 'success');
-        if (Array.isArray(st.objective_diff) && st.objective_diff.length) {
-            this.addObjectiveDiff(st); // D3：与正常 done 一致
-        }
-        if (kind === 'chat') {
-            const reply = st.reply || st.summary || '';
-            if (reply) this.addMessage(reply, 'info');
-            return; // 闲聊：零文件改动、不 softReload
-        }
-        // 文件类：缓存已在服务端 staging→validate→promote→hot_publish 完成，等待短暂感知后就地刷新
-        await this.sleep(300);
-        await this.softReload();
     }
 
     // ── 井字棋 mini game（不保存数据）──

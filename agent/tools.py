@@ -1,6 +1,13 @@
 """Agent 工具集：定义 + 分发。
 
 工具描述会进入请求前缀，**改动会破坏缓存**，非必要不要动。
+
+v3 迁移（本次例外）：新增 get_rules_section / patch_rules / compile_rules /
+list_primitives / register_plugin 五个工具。工具描述变更导致的缓存 key 漂移
+是 v3 迁移的可接受代价（见手册 §15.1 / §18）。
+
+原则：所有 v3 工具只写 SSOT 一处 —— games/<game_id>/game.json（及极端兜底
+games/<game_id>/plugins/**）；WRITE_DENIED_PREFIXES 边界保持不变。
 """
 from __future__ import annotations
 
@@ -22,6 +29,108 @@ MAX_TOOL_CHARS = 12000
 # 越权在 main.py 加 _auto_seat 绕过门禁，制造幽灵占座副作用。
 # tools/ 不整体封锁——prompt 允许修 tools/selftest.py 的 harness 自身 bug。
 WRITE_DENIED_PREFIXES = ("main.py", "run.py", "core/", "agent/")
+
+# ── v3 常量 ──────────────────────────────────────────────────────────────
+# game.json 顶层语义分区（手册 §5.2 / §17.3，Agent 按"玩家动词"定位的唯一入口）
+RULE_SECTIONS = ("board", "pieces", "setup", "turn", "goal",
+                 "mechanisms", "effects", "ai", "meta")
+# list_primitives 的 domain 取值（手册 §4.2 / §15.1）
+PRIMITIVE_DOMAINS = ("selector", "move", "goal", "turn", "mech", "effect", "condition")
+_DOMAIN_ALIASES = {"sel": "selector", "select": "selector", "cond": "condition",
+                   "mechanism": "mech"}   # 其余 domain 已是规范名，原样通过
+
+# 内置原语字典（手册 §6/7.4/8.3/9.2/10.2/11.2/12.3-12.4 逐条摘录）。
+# 若 core.compiler 暴露 PRIMITIVE_REGISTRY / PRIMITIVES，优先读注册表；
+# 否则用本字典兜底，确保"未知原语先 list_primitives 不要猜"在编译器未就绪时也可用。
+_BUILTIN_PRIMITIVES: Dict[str, Dict[str, str]] = {
+    "selector": {
+        "sel.pieces": "按条件筛棋子：select/from/where/limit",
+        "sel.cells": "按条件筛格子：select/from/where/limit",
+        "sel.line": "筛共线棋子（横/竖/斜）：from/of_type/of_side/pattern/directions",
+        "sel.player": "筛玩家：from/where",
+    },
+    "condition": {
+        "cond.in_region": "{pos,region} 位置在命名区域内",
+        "cond.crossed_river": "{pos?,side?} 已过河",
+        "cond.same_side": "{pos?,side?} 在己方半场",
+        "cond.at_row": "{pos?,value} 指定行",
+        "cond.at_col": "{pos?,value} 指定列",
+        "cond.is_type": "{type} 棋子类型匹配",
+        "cond.is_alive": "{} 棋子存活",
+        "cond.in_check": "{side} 该方被将军",
+        "cond.count": "{select,op,value} 选择结果数量比较（连接选择器与胜负的桥）",
+        "cond.all": "{conditions[]} 逻辑与",
+        "cond.any": "{conditions[]} 逻辑或",
+        "cond.not": "{conditions[]} 逻辑非",
+        "cond.custom": "{plugin} 插件扩展",
+    },
+    "move": {
+        "move.jump": "跳到相对偏移：to/block/land/sym/when（马走日）",
+        "move.ray": "射线移动：dir/max/screens/land/sym/when（车走直线、炮翻山）",
+        "move.forward": "按阵营方向前进：steps/when（红 y−、黑 y+）",
+        "move.pattern": "自定义落点图案：offsets/sym/when",
+        "move.teleport": "传送到区域内任意格：to_region/land/when",
+        "move.place_empty": "落子在空格（五子棋类放置）",
+    },
+    "goal": {
+        "goal.reach": "达成某局面即胜（id/display/priority/for/achieve/test）",
+        "goal.eliminate": "消灭满足条件的棋子即胜（吃帅）",
+        "goal.stalemate": "对方无合法着法（困毙）",
+        "goal.survive": "坚持 N 回合/满足条件（守住）",
+        "pattern.consecutive": "同色连续 N 子：length/directions（五子连珠）",
+        "pattern.occupied": "占满某区域/格子集：region",
+        "pattern.checkmate": "对方无合法着法且被将军：side",
+        "pattern.reach_cell": "己方棋子到达指定格：select/region",
+        "pattern.accumulate": "资源/计分达到阈值：var/op/value",
+        "pattern.custom": "插件扩展：plugin（走 register_plugin 注册）",
+    },
+    "turn": {
+        "turn.alternating": "轮流行动：order/first",
+        "turn.action_points": "每回合行动点：per_turn/random/allow_zero",
+        "turn.extra": "满足条件额外行动：when/count",
+        "turn.skip": "跳过某方回合：when/side",
+        "turn.order_override": "改变行动顺序：when/next",
+    },
+    "mech": {
+        "mech.freeze": "冻结若干回合：target/turns/reason",
+        "mech.ai_takeover": "AI 接管某方：side/reason",
+        "mech.random_steps": "随机行动点：side/distribution/allow_zero",
+        "mech.move_limit": "步数上限：side/limit/scope",
+        "mech.player_control": "玩家接管：side/player",
+        "mech.extra_turn": "额外回合：when/count",
+        "mech.self_check_guard": "送将禁手开关：enabled",
+        "mech.flying_general": "飞将（将帅照面）开关：enabled",
+        "mech.invulnerable": "无敌：target/duration",
+        "mech.no_capture": "禁止吃子：target/scope",
+        "mech.custom": "插件扩展：plugin",
+    },
+    "effect": {
+        "effect.on_capture": "吃子后触发",
+        "effect.on_move": "移动后触发",
+        "effect.on_turn_start": "回合开始触发",
+        "effect.on_turn_end": "回合结束触发",
+        "effect.on_check": "被将军触发",
+        "effect.on_custom": "插件事件",
+        "action.spawn": "生成棋子",
+        "action.remove": "移除棋子",
+        "action.transform": "改变棋子类型/属性",
+        "action.teleport": "移动棋子到指定格",
+        "action.set_var": "读写局面变量（计分/连击）",
+        "action.grant_ap": "增减行动点",
+        "action.apply_mech": "施加机制",
+        "action.emit": "前端展示事件",
+        "action.custom": "插件扩展",
+    },
+}
+
+# 插件注册白名单（手册 §16.4：只增不改 + 强白名单 + 注册门禁）
+ALLOWED_PLUGIN_PROVIDES = ("goal.pattern", "move", "mech", "condition",
+                           "effect", "selector", "region", "action")
+
+_PLUGIN_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
+_PLUGIN_FILE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.py$")
+_GAME_JSON_RE = re.compile(r"^games/[^/]+/game\.json$")
+_PLUGIN_REGISTRY_RE = re.compile(r"^games/[^/]+/plugins/registry\.json$")
 
 TOOLS: List[Dict[str, Any]] = [
     {
@@ -146,11 +255,80 @@ TOOLS: List[Dict[str, Any]] = [
             },
         },
     },
+    # ── v3 工具（手册 §15）：只读语义分区 → 定点 patch SSOT → 立即编译 → finish ──
+    {
+        "type": "function",
+        "function": {
+            "name": "get_rules_section",
+            "description": "v3：只读 game.json 的一个顶层语义分区（board/pieces/setup/turn/goal/mechanisms/effects/ai/meta），返回该分区的 JSON 文本。定位玩法概念第一步：玩家动词→分区，一次读对、零绕路。省略 section 则返回全部顶层键与各分区摘要。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "section": {"type": "string",
+                                "description": "顶层分区名：board|pieces|setup|turn|goal|mechanisms|effects|ai|meta"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "patch_rules",
+            "description": "v3：对 SSOT（games/<game>/game.json）做定点 patch，只改一处、全项目生效。path 是 game.json 内的点分路径（如 goal.win 或 pieces.horse.moves），value 是新值；首段必须是语义分区。改完必须立即 compile_rules()。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "点分路径，如 goal.win / pieces.horse.moves / board.size"},
+                    "value": {"description": "该路径的新值（任意 JSON 值）"},
+                },
+                "required": ["path", "value"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "compile_rules",
+            "description": "v3：立即编译当前 game.json（Schema→原语→引用→组合→语义五阶段）。成功返回结构化摘要；失败逐条返回 path+constraint+suggestion，按建议修正后重编。本轮改过 game.json 必须编译成功才能 finish。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_primitives",
+            "description": "v3：查原语字典，防拼写错误。可按 domain 过滤：selector|move|goal|turn|mech|effect|condition。未知原语先查这里，不要凭记忆猜原语名/kind/pattern。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "domain": {"type": "string",
+                               "description": "可选过滤域：selector|move|goal|turn|mech|effect|condition（别名 sel/cond 亦可）"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "register_plugin",
+            "description": "v3 极端兜底：在 games/<game>/plugins/registry.json 注册一个插件（id/provides/file/name），用于内置原语确实表达不了的天才玩法。受白名单与格式强校验；只增不改、不改内核。普通改造不要用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "plugin_id": {"type": "string", "description": "插件 id：小写字母开头，仅 a-z0-9_，≤40 字符"},
+                    "provides": {"type": "string", "description": "扩展点：goal.pattern|move|mech|condition|effect|selector|region|action"},
+                    "file": {"type": "string", "description": "插件 .py 文件名（位于 plugins/ 下，如 five_line_win.py）"},
+                    "name": {"type": "string", "description": "展示名（可选）"},
+                },
+                "required": ["plugin_id", "provides", "file"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
             "name": "validate",
-            "description": "校验构建：Python 语法、引擎随机对局自检、JS 语法、HTTP 冒烟。返回 ok/errors。",
+            "description": "校验构建：Python 语法、引擎随机对局自检、JS 语法、HTTP 冒烟、v3 game.json 编译门禁。返回 ok/errors。",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -214,9 +392,26 @@ TOOLS: List[Dict[str, Any]] = [
 ]
 
 
+class FastPathState:
+    """V3-06：本轮所有 ToolContext（主理人 + 工人）共享的快速通道资格。
+
+    初始 eligible=True。只有「全部规则改动都是对 game.json 已有字段做值替换」
+    才保持 True；任何 add 回退、整文件写、Python 写、插件注册、配置写都会
+    由工具层调用 cancel_fast_path 永久取消本轮资格。
+    """
+    __slots__ = ("eligible", "py_written", "reason")
+
+    def __init__(self):
+        self.eligible = True
+        self.py_written = False
+        self.reason = ""
+
+
 class ToolContext:
     def __init__(self, build: Build, game_id: str, role: str = "orchestrator",
-                 allowed_files: Optional[List[str]] = None):
+                 allowed_files: Optional[List[str]] = None,
+                 fast_state: Optional[FastPathState] = None):
+        self._fast = fast_state or FastPathState()
         self.build = build
         self.game_id = game_id
         self.role = role
@@ -238,6 +433,43 @@ class ToolContext:
         self.notes: List[str] = []
         self.writes: int = 0
         self.reads: int = 0
+        # ── v3 编译门禁状态（手册 D7/D10 / §13.1 / §14）──
+        # 本轮是否动过 SSOT（game.json 或 plugins/registry.json）：脏 → finish 前必须编译成功。
+        self.game_json_modified: bool = False
+        self.rules_modified: bool = False
+        self.last_compile_ok: Optional[bool] = None   # None=尚未编译 / True=成功 / False=失败
+        self.last_compile_detail: str = ""            # 最近一次编译的摘要或错误串，供 finish 反馈
+
+    def mark_rules_modified(self, why: str = ""):
+        """标记本轮改动了规则 SSOT；同时使上一次编译结果作废。"""
+        self.rules_modified = True
+        if "game.json" in why:
+            self.game_json_modified = True
+        self.last_compile_ok = None
+        self.last_compile_detail = ""
+
+    # ── V3-06 快速通道状态（委托给本轮共享状态，工人写操作同样生效）──
+    @property
+    def fast_path_eligible(self) -> bool:
+        return self._fast.eligible
+
+    @fast_path_eligible.setter
+    def fast_path_eligible(self, value: bool):
+        self._fast.eligible = bool(value)
+
+    @property
+    def py_written(self) -> bool:
+        return self._fast.py_written
+
+    @py_written.setter
+    def py_written(self, value: bool):
+        self._fast.py_written = bool(value)
+
+    def cancel_fast_path(self, why: str = ""):
+        """本轮已引入新逻辑/新结构：永久取消快速通道，回退完整校验。"""
+        if self._fast.eligible and why:
+            self._fast.reason = why
+        self._fast.eligible = False
 
     def guard_write(self, rel: str):
         rel = rel.lstrip("/")
@@ -254,8 +486,79 @@ class ToolContext:
                     f"该文件不在你的职责范围：{rel}。你只能写：{', '.join(self.allowed_files)}")
 
 
+def is_fast_path(ctx: "ToolContext") -> bool:
+    """V3-06 快速通道判定（纯函数，便于单测）。
+
+    仅当：本轮未被任何新逻辑/新结构写操作取消资格、改过规则 SSOT、
+    且本轮 compile_rules 成功、且没有 Python 写操作时返回 True。
+    编译门禁（last_compile_ok is True）是安全底线，绝不能省。
+    """
+    return bool(
+        getattr(ctx, "fast_path_eligible", False)
+        and getattr(ctx, "rules_modified", False)
+        and getattr(ctx, "last_compile_ok", None) is True
+        and not getattr(ctx, "py_written", False)
+    )
+
+
 def _clip(s: str, n: int = MAX_TOOL_CHARS) -> str:
     return s if len(s) <= n else s[:n] + f"\n…（已截断，共 {len(s)} 字符）"
+
+
+def _track_rules_write(ctx: "ToolContext", rel: str):
+    """任何写路径（write_file/edit_file/delete_file）碰到 SSOT 都要作废编译态。
+
+    只认 games/<game>/game.json 与 games/<game>/plugins/registry.json 这类规则写点；
+    普通配置文件（configs/*.json）不改 v3 编译门禁语义，保持 v2 兼容。
+    """
+    rel = (rel or "").lstrip("/")
+    if rel.lower().endswith(".py"):
+        ctx.py_written = True
+    if _GAME_JSON_RE.match(rel):
+        ctx.mark_rules_modified("game.json")
+    elif _PLUGIN_REGISTRY_RE.match(rel):
+        ctx.mark_rules_modified("plugins/registry.json")
+
+
+def _load_primitive_registry() -> Dict[str, Dict[str, str]]:
+    """优先读编译器暴露的原语注册表；无则用内置字典（与手册一致）兜底。
+
+    core.compiler 由 V3-01 交付，契约不保证暴露注册表；这里容忍任意形态：
+    - 若提供 PRIMITIVES / PRIMITIVE_REGISTRY（dict）且含 domain 键 → 采用；
+    - 若提供 list_primitives() 可调用 → 采用其返回；
+    - 否则用 _BUILTIN_PRIMITIVES，保证 Agent 查字典这条路径永远可用。
+    """
+    registry = {d: dict(v) for d, v in _BUILTIN_PRIMITIVES.items()}
+    try:
+        from core import compiler as _c
+        for attr in ("PRIMITIVE_REGISTRY", "PRIMITIVES", "DOMAINS"):
+            reg = getattr(_c, attr, None)
+            if isinstance(reg, dict) and any(k in reg for k in PRIMITIVE_DOMAINS):
+                return {d: dict(reg.get(d, {})) for d in PRIMITIVE_DOMAINS}
+        fn = getattr(_c, "list_primitives", None)
+        if callable(fn):
+            reg = fn()
+            if isinstance(reg, dict) and any(k in reg for k in PRIMITIVE_DOMAINS):
+                return {d: dict(reg.get(d, {})) for d in PRIMITIVE_DOMAINS}
+        # 编译器当前以 primitive_names(domain)->List[str] 暴露注册表；把它作为
+        # "编译器实际接受的规范名"并入内置字典，语义说明仍取手册内置字典。
+        names_fn = getattr(_c, "primitive_names", None)
+        if callable(names_fn):
+            for d in PRIMITIVE_DOMAINS:
+                try:
+                    names = list(names_fn(d) or [])
+                except Exception:
+                    names = []
+                if names:
+                    registry.setdefault(d, {})
+                    known = set(registry[d]) | {n.split(".")[0] for n in registry[d]}
+                    extra = [n for n in names if n not in known and f"{n}" not in registry[d]]
+                    registry[d]["_compiler_canonical"] = ", ".join(names)
+                    for n in extra:
+                        registry[d][n] = "（编译器注册名，语义见手册同名原语）"
+    except Exception:
+        pass
+    return registry
 
 
 async def dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
@@ -296,6 +599,8 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
             return "ERROR: content 不能为空"
         b.write(rel, content)
         ctx.writes += 1
+        ctx.cancel_fast_path(f"write_file 整文件写 {rel}")
+        _track_rules_write(ctx, rel)
         return f"OK 已写入 {rel}（{len(content)} 字符）" + _swap_engine_warning(ctx, rel)
 
     if name == "edit_file":
@@ -321,6 +626,8 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         text = text.replace(old, new) if args.get("replace_all") else text.replace(old, new, 1)
         b.write(rel, text)
         ctx.writes += 1
+        ctx.cancel_fast_path(f"edit_file 写 {rel}")
+        _track_rules_write(ctx, rel)
         return f"OK 已修改 {rel}" + _swap_engine_warning(ctx, rel)
 
     if name == "delete_file":
@@ -328,6 +635,8 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         ctx.guard_write(rel)
         b.delete(rel)
         ctx.writes += 1
+        ctx.cancel_fast_path(f"delete_file 写 {rel}")
+        _track_rules_write(ctx, rel)
         return f"OK 已删除 {rel}"
 
     if name == "grep":
@@ -454,7 +763,255 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         b.write(str(path.relative_to(b.root)),
                 json.dumps(new_data, ensure_ascii=False, indent=2))
         ctx.writes += 1
+        # 配置改动会绕过 game.json 编译门禁，必须回退完整校验。
+        ctx.cancel_fast_path(f"patch_config 写 {cname}.json")
         return f"OK 已应用 {len(ops)} 条 patch 到 {cname}.json"
+
+    if name == "get_rules_section":
+        # 手册 §15.1/15.2：只读一个顶层语义分区，一次读对、零绕路。
+        rel = f"games/{ctx.game_id}/game.json"
+        path = b.resolve(rel)
+        section = (args.get("section") or "").strip()
+        if not path.exists():
+            return ("ERROR: 找不到 SSOT 规则文件 games/%s/game.json。"
+                    "v3 玩法语义只有一个入口；请先用 write_file 建立该文件"
+                    "（含 _schema/meta/board/pieces/setup/turn/goal/mechanisms/effects/ai）再 patch。"
+                    % ctx.game_id)
+        ctx.reads += 1
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as e:
+            return f"ERROR: game.json 不是合法 JSON，无法读取分区: {e}"
+        if not section:
+            keys = list(data.keys())
+            summary = {k: (f"[{type(data[k]).__name__}] " +
+                           (f"{len(data[k])} 项" if isinstance(data[k], (list, dict)) else str(data[k])[:60]))
+                       for k in keys}
+            return ("game.json 顶层键：" + ", ".join(keys) + "\n" +
+                    json.dumps(summary, ensure_ascii=False, indent=2) +
+                    "\n用 get_rules_section(section=\"<分区名>\") 只读一个分区。")
+        if section not in RULE_SECTIONS:
+            return (f"ERROR: 未知语义分区 '{section}'。可用分区：" +
+                    "|".join(RULE_SECTIONS) +
+                    "。（_schema 不是玩法分区，compile_rules 会校验它）")
+        if section not in data:
+            return f"ERROR: game.json 中没有 '{section}' 分区。当前顶层键：" + ", ".join(data.keys())
+        return (f"分区 {section}（games/{ctx.game_id}/game.json，只读）：\n" +
+                json.dumps(data[section], ensure_ascii=False, indent=2))
+
+    if name == "patch_rules":
+        # 手册 §15.1/15.2：对 SSOT 定点 patch，只写一处。
+        rel = f"games/{ctx.game_id}/game.json"
+        ctx.guard_write(rel)   # WRITE_DENIED 边界不变；这里守的是"不写平台代码"
+        dot_path = (args.get("path") or "").strip()
+        if not dot_path:
+            return "ERROR: path 不能为空"
+        parts = dot_path.split(".")
+        if parts[0] not in RULE_SECTIONS and parts[0] != "_schema":
+            return (f"ERROR: path 首段必须是语义分区（{'|'.join(RULE_SECTIONS)}|_schema），"
+                    f"收到 '{parts[0]}'。禁止在 game.json 顶层自造字段。")
+        if any(p == "" for p in parts):
+            return f"ERROR: path 含空段（连续的点）: {dot_path}"
+        if "value" not in args:
+            return "ERROR: 缺少 value（传 null 需显式写 value:null）"
+        # 点分路径 → RFC6902 JSON Pointer（转义 ~ /，数组下标原样保留）
+        pointer = "/" + "/".join(p.replace("~", "~0").replace("/", "~1") for p in parts)
+        path = b.resolve(rel)
+        if not path.exists():
+            return f"ERROR: 找不到 {rel}，请先 write_file 建立 SSOT。"
+
+        from core.json_patch_utils import apply_patch
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as e:
+            return f"ERROR: game.json 不是合法 JSON: {e}"
+        # V3-06：replace 成功 = 纯已有字段值替换（快速通道候选）；
+        # 一旦回退到 add 就是新增字段/结构，永久取消本轮快速通道资格。
+        used_add = False
+        try:
+            try:
+                new_data = apply_patch(data, [{"op": "replace", "path": pointer, "value": args["value"]}])
+            except Exception:
+                used_add = True
+                new_data = apply_patch(data, [{"op": "add", "path": pointer, "value": args["value"]}])
+        except Exception as e:
+            return f"ERROR: patch 失败（path={dot_path}）: {e}"
+        b.write(rel, json.dumps(new_data, ensure_ascii=False, indent=2))
+        ctx.writes += 1
+        if used_add:
+            ctx.cancel_fast_path(f"patch_rules add 新字段 {dot_path}")
+        ctx.mark_rules_modified(rel)
+        return (f"OK 已定点 patch {rel} 的 {dot_path}（唯一写点，SSOT）。"
+                "⚠ 本轮规则已改动，必须立即 compile_rules() 成功才能 finish。")
+
+    if name == "compile_rules":
+        # 手册 D7/D10 / §13 / §14：改后立即编译，错误聚合一次返回。
+        ctx.rules_modified = ctx.rules_modified or ctx.game_json_modified
+        rel = f"games/{ctx.game_id}/game.json"
+        path = b.resolve(rel)
+        if not path.exists():
+            ctx.last_compile_ok = False
+            ctx.last_compile_detail = f"找不到 {rel}"
+            return ("FAILED: 编译失败 —— 找不到 SSOT games/%s/game.json。"
+                    "请先 write_file / patch_rules 建立规则文件。" % ctx.game_id)
+        try:
+            game = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as e:
+            ctx.last_compile_ok = False
+            ctx.last_compile_detail = f"game.json JSON 解析失败: {e}"
+            return f"FAILED: 编译失败 —— game.json 不是合法 JSON: {e}"
+        try:
+            from core.compiler import compile_game
+        except Exception as e:
+            # 编译器属冻结内核（V3-01 交付）。此处如实暴露依赖缺口，不放宽门禁。
+            ctx.last_compile_ok = False
+            ctx.last_compile_detail = f"编译器不可用: {type(e).__name__}: {e}"
+            return ("FAILED: 编译失败 —— 无法加载 core.compiler.compile_game："
+                    f"{type(e).__name__}: {e}。这是平台依赖，不要改 core/；请在上报里说明。")
+        try:
+            result = compile_game(game, ctx.game_id)
+        except Exception as e:
+            ctx.last_compile_ok = False
+            ctx.last_compile_detail = f"compile_game 抛异常: {type(e).__name__}: {e}"
+            return ("FAILED: 编译异常（禁止 finish）: "
+                    f"{type(e).__name__}: {e}。按错误修正 game.json 后重编。")
+        ok = bool(getattr(result, "ok", False))
+        errors = list(getattr(result, "errors", None) or [])
+        warnings = list(getattr(result, "warnings", None) or [])
+        ctx.last_compile_ok = ok
+        if ok:
+            compiled = getattr(result, "compiled", None)
+            sections: List[str] = []
+            if isinstance(compiled, dict):
+                sections = list((compiled.get("sections") or {}).keys())
+            elif compiled is not None:
+                sections = list((getattr(compiled, "sections", None) or {}).keys())
+            if not sections:
+                sections = ["board", "moves", "goal", "turn", "mechanisms", "effects", "ai"]
+            source_hash = compiled.get("source_hash") if isinstance(compiled, dict) \
+                else getattr(compiled, "source_hash", None)
+            digest = {
+                "ok": True, "game_id": ctx.game_id,
+                "sections": sections,
+                "source_hash": (str(source_hash)[:12] + "…") if source_hash else None,
+                "warnings": warnings,
+            }
+            ctx.last_compile_detail = "编译成功"
+            return ("OK 编译成功（game.json → CompiledRules，不可变产物已就绪）。\n" +
+                    json.dumps(digest, ensure_ascii=False) +
+                    ("\n⚠ 编译告警：" + "; ".join(str(w) for w in warnings) if warnings else "") +
+                    "\n现在可以 finish()。")
+        # 失败：逐条返回 path + constraint + suggestion（手册 §14 错误契约）
+        lines = ["FAILED: game.json 编译未通过，禁止 finish。请逐条按 suggestion 修正后重编（一次性返回全部错误）："]
+        for i, err in enumerate(errors, 1):
+            if isinstance(err, dict):
+                code = err.get("code", "E_UNKNOWN")
+                p = err.get("path", "<root>")
+                cons = err.get("constraint", "")
+                sug = err.get("suggestion", "")
+                ex = err.get("example")
+                line = (f"{i}. [{code}] path={p}\n   constraint: {cons}\n"
+                        f"   suggestion: {sug}")
+                if ex is not None:
+                    line += f"\n   example: {json.dumps(ex, ensure_ascii=False)}"
+                lines.append(line)
+            else:
+                lines.append(f"{i}. {err}")
+        if warnings:
+            lines.append("告警：" + "; ".join(str(w) for w in warnings))
+        ctx.last_compile_detail = "\n".join(lines)
+        return "\n".join(lines)
+
+    if name == "list_primitives":
+        # 手册 §4.2 / §15.1：查原语字典，先查后写，不猜名字。
+        domain = (args.get("domain") or "").strip().lower()
+        domain = _DOMAIN_ALIASES.get(domain, domain)
+        registry = _load_primitive_registry()
+        if domain:
+            if domain not in PRIMITIVE_DOMAINS:
+                return (f"ERROR: 未知 domain '{domain}'。可用：" +
+                        "|".join(PRIMITIVE_DOMAINS))
+            body = {domain: registry.get(domain, {})}
+        else:
+            body = registry
+        return ("v3 原语字典（写 game.json 前先核对 kind/on/pattern/原语名，未知原语不要猜）：\n" +
+                json.dumps(body, ensure_ascii=False, indent=2))
+
+    if name == "register_plugin":
+        # 手册 §16：极端兜底，只增独立文件 + 强白名单 + 注册门禁；不动内核。
+        pid = (args.get("plugin_id") or "").strip()
+        provides = (args.get("provides") or "").strip()
+        file_name = (args.get("file") or "").strip()
+        pname = (args.get("name") or "").strip()
+        if not _PLUGIN_ID_RE.match(pid):
+            return "ERROR: plugin_id 非法（需小写字母开头，仅 a-z0-9_，2~40 字符）"
+        if provides not in ALLOWED_PLUGIN_PROVIDES:
+            return ("ERROR: provides 不在白名单。可用：" +
+                    "|".join(ALLOWED_PLUGIN_PROVIDES))
+        if not _PLUGIN_FILE_RE.match(file_name) or ".." in file_name:
+            return "ERROR: file 必须是 plugins/ 下的简单 .py 文件名（不含路径/..）"
+        # ── 真相源对齐（B2 修复）──────────────────────────────────────────
+        # 编译器 stages._walk_refs / stage3_references 校验 plugin:<id> 时读的是
+        # game.json 顶层 plugins_registry；而 plugins/registry.json 只被本工具读写。
+        # 两处若不同步，注册成功后 game.json 里的 plugin:<id> 引用仍报
+        # E_PLUGIN_NOT_REGISTERED（QA 实测 B2）。
+        # compile_game(game, game_id) 是冻结 API，CompileContext 只持有 game dict、
+        # 无 build 根，编译器无法自行读 registry.json；故在工具侧「一次注册、两处
+        # 落盘」：registry.json 保留插件元数据（provides/file/name），game.json 顶层
+        # plugins_registry 作为编译器唯一真相源（SSOT）。
+        # 注意：这是工具级 patch（b.write），不是直接改出厂 game.json 文件。
+        # 先读并校验 game.json（写 registry.json 之前），避免解析失败造成半写。
+        game_rel = f"games/{ctx.game_id}/game.json"
+        ctx.guard_write(game_rel)   # 与 patch_rules 同一写边界；仅规则写点放行
+        game_path = b.resolve(game_rel)
+        if not game_path.exists():
+            return f"ERROR: 找不到 SSOT {game_rel}，无法同步 plugins_registry。"
+        try:
+            game_data = json.loads(game_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            return f"ERROR: game.json 解析失败，无法同步 plugins_registry: {e}"
+        if not isinstance(game_data, dict):
+            return "ERROR: game.json 顶层必须是对象，无法同步 plugins_registry"
+        reg_ids = game_data.get("plugins_registry")
+        if reg_ids is None:
+            reg_ids = []
+        if not isinstance(reg_ids, list) or any(not isinstance(x, str) for x in reg_ids):
+            return "ERROR: game.json 顶层 plugins_registry 必须是字符串数组"
+        # ── 真相源对齐结束 ────────────────────────────────────────────────
+
+        rel = f"games/{ctx.game_id}/plugins/registry.json"
+        ctx.guard_write(rel)   # 仅放行 games/<game>/plugins/**，平台代码仍不可写
+        path = b.resolve(rel)
+        if path.exists():
+            try:
+                registry = json.loads(path.read_text(encoding="utf-8"))
+            except Exception as e:
+                return f"ERROR: registry.json 解析失败: {e}"
+        else:
+            registry = {}
+        plugins = registry.setdefault("plugins", {})
+        if not isinstance(plugins, dict):
+            return "ERROR: registry.json 的 plugins 字段必须是对象"
+        if pid in plugins:
+            return f"ERROR: 插件 {pid} 已注册；注册门禁不允许覆盖（只增不改）。"
+        plugins[pid] = {
+            "id": pid, "provides": provides, "file": file_name,
+            "name": pname or pid,
+        }
+        # 只增去重：幂等补齐 game.json 顶层 plugins_registry（编译器读取处）
+        if pid not in reg_ids:
+            reg_ids.append(pid)
+        game_data["plugins_registry"] = reg_ids
+        b.write(rel, json.dumps(registry, ensure_ascii=False, indent=2))
+        b.write(game_rel, json.dumps(game_data, ensure_ascii=False, indent=2))
+        ctx.writes += 2   # 一次注册落两处：registry.json + game.json
+        ctx.cancel_fast_path("register_plugin 新增插件/机制")
+        ctx.mark_rules_modified(game_rel)   # 两处均为规则写点；game.json 变更触发重编门禁
+        return (f"OK 已在 games/{ctx.game_id}/plugins/registry.json 注册插件 {pid}"
+                f"（provides={provides}, file={file_name}），并同步写入同目录 game.json "
+                f"顶层 plugins_registry（编译器读取处，当前 {len(reg_ids)} 项）。"
+                "请在 game.json 以 plugin:<id> 引用，并 compile_rules() 验证；"
+                "插件 .py 请用 write_file 写入 games/%s/plugins/。" % ctx.game_id)
 
     if name == "validate":
         if not ctx.validate_hook:
@@ -498,8 +1055,23 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
     if name == "finish":
         if ctx.role != "orchestrator":
             return "ERROR: 只有主理人可以发布"
+        # ── v3 硬门禁（手册 D7/D10 / §13.1 / §20 A6）：改过 SSOT 必须编译成功；失败不发布 ──
+        # 失败即返工：不置 finished、不进 publish，把结构化错误原样推回 Agent。
+        if ctx.last_compile_ok is False:
+            # 只要本轮出现过编译失败就一律拦（即使用 worker 等非本 ctx 路径改了 game.json，
+            # 或 compile_rules 在空 ctx 上直接失败）——"失败不进入发布"是硬要求。
+            return ("FAILED: 最近一次 compile_rules 失败，禁止 finish。\n"
+                    + (ctx.last_compile_detail or "请调用 compile_rules() 查看逐条错误") +
+                    "\n按 path+constraint+suggestion 修正后重编，成功才能 finish。")
+        if ctx.rules_modified and ctx.last_compile_ok is not True:
+            # 改过 SSOT 但从没成功编译过（last_compile_ok is None）→ 先编译。
+            return ("FAILED: 本轮改过 game.json（或插件注册表），但还没有 compile_rules 成功。"
+                    "请先调用 compile_rules()；编译通过后再 finish。")
         ctx.summary = args.get("summary") or ""
         ctx.target_game = (args.get("game") or "").strip()
+        if ctx.target_game and ctx.target_game != ctx.game_id:
+            # 换棋种是全新规则面：即便本轮 patch 全是 replace，也必须全量校验。
+            ctx.cancel_fast_path("finish 切换棋种")
         ctx.finished = True
         if ctx.finish_hook:
             msg = await ctx.finish_hook()

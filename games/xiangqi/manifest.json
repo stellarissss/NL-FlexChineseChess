@@ -1,9 +1,15 @@
 {
   "id": "xiangqi",
   "name": "无限制象棋",
-  "description": "中国象棋 · 支持自然语言实时改规",
+  "description": "中国象棋 · v3 JSON 原语系统（单一 game.json SSOT · 改 JSON 即改玩法）",
   "interaction": "move",
   "config_files": ["board", "pieces_red", "pieces_black", "rules", "ui_config"],
+  "schema": "v3.0",
+  "rules_file": "game.json",
+  "compiler": "core/compiler",
+  "engine_api": "Engine",
   "author": "ChessSage",
-  "version": "2.0.0"
+  "version": "3.0.0",
+  "width": 9,
+  "height": 10
 }

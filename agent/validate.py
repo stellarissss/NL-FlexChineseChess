@@ -704,6 +704,64 @@ async def check_http(build: Build) -> Dict[str, Any]:
     return {"ok": not errs, "errors": errs}
 
 
+def check_compiled_rules(build: Build, game_id: str) -> Dict[str, Any]:
+    """v3 编译门禁（手册 §13 / §18.3）：编译当前 build 的 game.json。
+
+    这是 v3 对缓存侧的**唯一**改动点：run_validation 调用本 helper，因此
+    Agent 校验/finish 与缓存命中 applier 两条路径都会经过同一道编译门禁。
+    不改缓存核心结构、不改 applier。
+
+    设计取舍：
+    - 没有 game.json → 视为尚未迁移到 v3 的棋种（v2 兼容），不编译、不门禁。
+    - 有 game.json 但编译失败 → 结构化错误计入 errors（path+constraint+suggestion）。
+    - 编译器（冻结内核，V3-01 交付）暂不可用时 → 降级为 warning，不硬拦；
+      Agent 自主编辑仍由 tools.py 的 compile_rules / finish 硬门禁兜底。
+    - 只读 build 里的 game.json，不动任何文件。
+    """
+    out: Dict[str, Any] = {"errors": [], "warnings": []}
+    rel = f"games/{game_id}/game.json"
+    path = build.root / rel
+    if not path.is_file():
+        return out
+    try:
+        game = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        out["errors"].append(f"[v3 编译] {rel} 非法 JSON：{e}")
+        return out
+    try:
+        from core.compiler import compile_game
+    except Exception as e:
+        out["warnings"].append(
+            f"[v3 编译] 已检测到 {rel}，但冻结内核 core.compiler 不可用"
+            f"（{type(e).__name__}: {e}）；本轮跳过编译门禁，请确认编译器已交付。")
+        return out
+    try:
+        result = compile_game(game, game_id)
+    except Exception as e:
+        out["errors"].append(
+            f"[v3 编译] compile_game 异常：{type(e).__name__}: {e}。请修正 {rel} 后重试。")
+        return out
+    if bool(getattr(result, "ok", False)):
+        for w in (getattr(result, "warnings", None) or []):
+            out["warnings"].append(f"[v3 编译告警] {w}")
+        return out
+    for err in (getattr(result, "errors", None) or []):
+        if isinstance(err, dict):
+            out["errors"].append(
+                "[v3 编译] [{code}] {path}：{constraint}；建议：{suggestion}".format(
+                    code=err.get("code", "E_UNKNOWN"),
+                    path=err.get("path", "<root>"),
+                    constraint=err.get("constraint", ""),
+                    suggestion=err.get("suggestion", ""),
+                ))
+        else:
+            out["errors"].append(f"[v3 编译] {err}")
+        # 一次返回全部错误（手册 §14.3 聚合原则）；run_validation 统一截断。
+    if not out["errors"]:
+        out["errors"].append(f"[v3 编译] {rel} 编译失败（编译器未给出明细）。")
+    return out
+
+
 # 环境/门禁类错误的分诊标记：这类失败不是构建缺陷，禁止引导 Agent
 # 「改代码直到校验通过」（2026-11-11 /chess1 越权改 main.py 实案）。
 ENV_GATE_MARKERS = (
@@ -736,6 +794,11 @@ async def run_validation(build: Build, game_id: str, deep: bool = True,
 
     errors += check_python(build)
     errors += check_configs(build, game_id)
+    # v3 §18.3：唯一缓存侧改动点 —— 编译当前 build 的 game.json（失败计入 errors）。
+    # Agent 校验 / finish 与缓存命中 applier 都走本函数，故两条路径同过此门禁。
+    _v3 = check_compiled_rules(build, game_id)
+    errors += _v3.get("errors") or []
+    warnings += _v3.get("warnings") or []
     errors += check_piece_definitions(build, game_id)
     errors += check_rules_contract(build, game_id)
     errors += check_mechanism_contract(build, game_id)
