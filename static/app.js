@@ -2783,16 +2783,35 @@ class XiangqiBoard extends HTMLElement {
         }
     }
 
-    // 单用户发行版：无大厅、无令牌、无座位门禁。打开页面直接进入对局。
-    // 保留此方法名以兼容 init() 调用链，恒返回 true，且不启动任何心跳/占座逻辑。
+    // 占座门禁：进房先 enter 抢座，失败按错误类型分流到对应的门禁界面。
+    // 「免鉴权」只指 room1/2 不需要令牌，座位本身一律要占。
     async _roomGate() {
-        this._gatePassed = true;
-        return true;
+        const r = await this._roomApi('/api/room/enter', { token: this._token() });
+        if (r.status === 0) {
+            this._gateError('无法连接房间服务',
+                '网络异常，或服务正在重启。稍等几秒再试，也可以先回大厅换一间房。');
+            return false;
+        }
+        const data = r.data || {};
+        if (r.ok) {
+            this._roomStatus = data.status || null;
+            this._afterEnter();
+            return true;
+        }
+        if (r.status === 401 || data.need_token) { this._gateToken(); return false; }
+        if (data.reason === 'seat_held') { this._gateSeatConflict(data); return false; }
+        if (r.status === 409 || data.reason === 'occupied') { this._gateBusy(data); return false; }
+        this._gateError(data.error || '无法进入房间', '请稍后重试，或回大厅换一间房。');
+        return false;
     }
 
-    // 单用户发行版无需心跳/离开钩子（原用于续租房间座位），置空即可。
     _afterEnter() {
+        this._startRoomHeartbeat();
+        this._bindLeaveHooks();
         const st = this._roomStatus || {};
+        // 记下这次占座的「代数」：离开时的 beacon 带上它，服务端才分得清
+        // 「我要走了」和「刷新前那条迟到的 beacon」——否则刷新会把新租约解掉。
+        if (st.holder && st.holder.gen) this._leaseGen = st.holder.gen;
         if (st.title) document.title = `${st.title} · NL-FlexChineseChess`;
     }
 

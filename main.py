@@ -36,9 +36,11 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
 from pydantic import BaseModel
 
 from core import paths
+from core.access_log import ACCESS
 from core.client_diag import CLIENT_DIAG
 from core.engine import ActionError
 from core.meter import METER
+from core.room import COOKIE_NAME, ROOM, client_ip_from, token_slug
 from core.state import SESSION
 
 APP_VERSION = "3.0.0"
@@ -52,6 +54,42 @@ app.add_middleware(
 
 # V3-06：v3 主干不再加载任何缓存插件（cache_pool 仅作 v2 备份留在服务器侧）。
 # 启动侧不 import importlib、不注册缓存路由；os/sys 仍用于代码根注入与主服务逻辑。
+
+
+# ═══════════════════════════════════════════════════════════
+# 房间占座（V3-09B 从历史完整 build 移植）
+# 「免鉴权」= 免登录令牌（room1/2），绝不等于「免占座」。
+# 一人一桌由 ROOM 内存租约 + seat_registry 跨进程登记共同保证。
+# ═══════════════════════════════════════════════════════════
+
+COOKIE_PATH = os.environ.get("CHESS_COOKIE_PATH") or "/"
+COOKIE_DAYS = 15
+
+# 这些接口不需要令牌（大厅要能探活，页面要能引导）
+_TOKEN_FREE = {
+    "/api/room/status", "/api/room/enter", "/api/room/heartbeat",
+    "/api/room/release", "/api/room/info", "/api/client_log",
+    "/api/game/meta", "/api/apikey/status",
+}
+# 这些接口不续租（大厅轮询不能替房间里的人「假装还在」）
+_NO_TOUCH = {"/api/room/status", "/api/room/info", "/api/client_log",
+             "/api/logs/tokens"}
+# 房间自身的控制接口不受「必须是持有者」约束（否则连进门都会被自己拦住）
+_LEASE_EXEMPT = _TOKEN_FREE | _NO_TOUCH
+
+
+def _ctx(request: Request):
+    """解出这次请求的身份：来源 IP、客户端指纹、令牌明文。"""
+    ip = client_ip_from(dict(request.headers),
+                        request.client.host if request.client else "")
+    cid = (request.headers.get("x-chess-cid") or "").strip()[:64]
+    if not cid:
+        # 整页请求带不了自定义头，靠前端镜像的 cookie 认人（换 IP 不掉座）
+        cid = (request.cookies.get("chess_cid") or "").strip()[:64]
+    token = ROOM.token_from_cookie(request.cookies.get(COOKIE_NAME, ""))
+    if not token:
+        token = (request.headers.get("x-chess-token") or "")[:64] or None
+    return ip, cid, token
 
 
 def _now_iso() -> str:
@@ -75,6 +113,63 @@ async def _json_body(request: Request):
         return {"_parse_error": str(e)}
 
 
+async def _peek_json(response, limit: int = 262144):
+    """读一份 JSON 响应体用于日志，再把完整的流回放给客户端。
+
+    流式响应（SSE）与非 JSON 一律跳过——绝不能为了记日志破坏响应。
+    """
+    ctype = response.headers.get("content-type", "")
+    if "application/json" not in ctype:
+        return None, response
+    it = getattr(response, "body_iterator", None)
+    if it is None:
+        return None, response
+    chunks, total = [], 0
+    async for chunk in it:
+        b = chunk if isinstance(chunk, bytes) else str(chunk).encode()
+        total += len(b)
+        chunks.append(b)
+        if total > limit:
+            break
+    if total > limit:       # 太大：放弃记录，但把剩余流原样转给客户端
+        async for chunk in it:
+            chunks.append(chunk if isinstance(chunk, bytes) else str(chunk).encode())
+        body = b"".join(chunks)
+
+        async def replay_big():
+            yield body
+        response.body_iterator = replay_big()
+        return None, response
+    body = b"".join(chunks)
+
+    async def replay():
+        yield body
+    response.body_iterator = replay()
+    try:
+        return json.loads(body), response
+    except Exception:
+        return {"_raw": body[:800].decode("utf-8", "replace")}, response
+
+
+def _slim(payload):
+    """成功响应只留「能定位问题」的骨架；失败响应保留全量，方便复现现场。"""
+    if not isinstance(payload, dict):
+        return payload
+    bs = payload.get("board_state")
+    if not isinstance(bs, dict):
+        return payload
+    hist = bs.get("move_history") or []
+    out = dict(payload)
+    out["board_state"] = {
+        "current_turn": bs.get("current_turn"),
+        "game_status": bs.get("game_status"),
+        "piece_count": len(bs.get("pieces") or []),
+        "move_count": len(hist),
+        "last_moves": hist[-4:],
+    }
+    return out
+
+
 @app.middleware("http")
 async def diag_middleware(request: Request, call_next):
     """纯诊断中间件：无令牌、无门禁，只记录异常与耗时到前端诊断日志。"""
@@ -94,8 +189,84 @@ async def diag_middleware(request: Request, call_next):
         raise
 
 
+@app.middleware("http")
+async def room_guard(request: Request, call_next):
+    """占座门禁：只管 /api/*，静态资源与大厅探活不受影响。
+
+    与 diag_middleware 共存：本中间件只做「请求前置拦截 + ACCESS 日志」，
+    异常依旧向上抛给 diag_middleware 记录崩溃，二者互不吞异常。
+    """
+    if request.method == "OPTIONS":
+        return await call_next(request)
+
+    path = request.url.path
+    ip, cid, token = _ctx(request)
+
+    # 1) 令牌房间门禁：除白名单外的所有 /api/* 都要有效令牌
+    if ROOM.require_token and path.startswith("/api/") and path not in _TOKEN_FREE:
+        if not ROOM.check_token(token):
+            return JSONResponse(
+                {"success": False, "need_token": True, "error": "需要访客令牌"},
+                status_code=401)
+
+    # 2) 房间里的接口只对持有者开放，读也不给：没有座位就不该看到这桌棋。
+    #    —— 这是「房间不会同时挤进多人」的最后一道闸，必须在执行前拦，不能事后补。
+    if ROOM.enabled and path.startswith("/api/") and path not in _LEASE_EXEMPT:
+        if not ROOM.touch(ip, cid):
+            ACCESS.log(token, {"t": _now_iso(), "kind": "session",
+                               "event": "write_rejected" if request.method != "GET"
+                                        else "read_rejected",
+                               "path": path, "ip": ip, "cid": cid[:12]})
+            return JSONResponse(
+                {"success": False, "room_lost": True,
+                 "error": "房间已释放，请重新进入"}, status_code=409)
+
+    logging = ACCESS.enabled and bool(token)
+    t0 = time.perf_counter()
+    req_snapshot = await _json_body(request) if logging else None
+
+    try:
+        response = await call_next(request)
+    except Exception as e:
+        if logging:
+            import traceback
+            ACCESS.log(token, {
+                "t": _now_iso(), "kind": "crash", "method": request.method,
+                "path": path, "ip": ip, "cid": cid[:12],
+                "req": req_snapshot, "error": f"{type(e).__name__}: {e}",
+                "trace": traceback.format_exc()[-4000:],
+            })
+        raise
+
+    dur = (time.perf_counter() - t0) * 1000
+    resp_snapshot = None
+    if logging and path.startswith("/api/"):
+        resp_snapshot, response = await _peek_json(response)
+
+    if logging:
+        ok = response.status_code < 400 and not (isinstance(resp_snapshot, dict)
+                                                and resp_snapshot.get("success") is False)
+        ACCESS.log(token, {
+            "t": _now_iso(), "kind": "http",
+            "method": request.method, "path": path,
+            "query": (str(request.url.query) or "")[:300],
+            "status": response.status_code, "ms": round(dur, 1),
+            "ip": ip, "cid": cid[:12],
+            "ua": (request.headers.get("user-agent") or "")[:220],
+            "ref": (request.headers.get("referer") or "")[:200],
+            "game": SESSION.game_id, "build": str(SESSION.build_dir.name),
+            "req": req_snapshot,
+            "resp": _slim(resp_snapshot) if ok else resp_snapshot,
+        })
+    return response
+
+
 @app.on_event("startup")
 async def _on_startup():
+    await ACCESS.start()
+    if ROOM.room_id or ROOM.require_token:
+        print(f"[room] id={ROOM.room_id or '-'} token={ROOM.require_token} "
+              f"idle_ttl={ROOM.idle_ttl:.0f}s log={ACCESS.enabled}")
     asyncio.create_task(_realtime_loop())
 
 
@@ -164,6 +335,102 @@ async def _realtime_loop():
 
 def _active_root() -> Path:
     return SESSION.build_dir
+
+
+# ═══════════════════════════════════════════════════════════
+# 房间端点（V3-09B）：大厅探活 / 占座 / 心跳 / 释放
+# ═══════════════════════════════════════════════════════════
+
+def _decorate(st: Dict[str, Any]) -> Dict[str, Any]:
+    """给房间状态补上棋种信息，大厅据此显示「这间房在下什么」。"""
+    st["game"] = SESSION.game_id
+    st["game_name"] = (SESSION.manifest or {}).get("name") or SESSION.game_id
+    return st
+
+
+class RoomEnterReq(BaseModel):
+    token: Optional[str] = None
+    cid: Optional[str] = None
+    force: bool = False      # True = 「把我在别处的座位挪过来」
+
+
+class RoomReleaseReq(BaseModel):
+    cid: Optional[str] = None
+    gen: Optional[int] = None
+
+
+@app.get("/api/room/info")
+async def room_info(request: Request):
+    ip, cid, token = _ctx(request)
+    return {"success": True, "status": _decorate(ROOM.status(ip, cid, token)),
+            "stats": ROOM.stats}
+
+
+@app.get("/api/room/status")
+async def room_status(request: Request):
+    """大厅探活用：只读，不抢占也不续租。"""
+    ip, cid, token = _ctx(request)
+    return {"success": True, "status": _decorate(ROOM.status(ip, cid, token))}
+
+
+@app.post("/api/room/enter")
+async def room_enter(request: Request, payload: Optional[RoomEnterReq] = None):
+    ip, cid, cookie_token = _ctx(request)
+    body_token = ((payload.token if payload else "") or "").strip()
+    token = body_token or cookie_token
+
+    if ROOM.require_token and not ROOM.check_token(token):
+        ACCESS.log(token, {"t": _now_iso(), "kind": "session", "event": "denied",
+                           "reason": "bad_token", "ip": ip, "cid": cid[:12],
+                           "token_hint": (body_token[:4] + "…") if body_token else ""})
+        return JSONResponse({"success": False, "need_token": True,
+                             "error": "访客令牌无效"}, status_code=401)
+
+    res = ROOM.enter(ip, cid, request.headers.get("user-agent") or "", token,
+                     force=bool(payload.force) if payload else False)
+    body = {"success": res["ok"], "fresh": res.get("fresh", False),
+            "reason": res.get("reason"), "status": _decorate(res["status"])}
+    if not res["ok"]:
+        if res.get("reason") == "seat_held":
+            body["held_room"] = res.get("held_room")
+            body["error"] = f"你已在 ROOM_{res.get('held_room', '?')} 占座"
+        else:
+            body["error"] = ("房间正在使用中" if res.get("reason") == "occupied"
+                             else "无法进入房间")
+    resp = JSONResponse(body, status_code=200 if res["ok"] else 409)
+    if body_token and ROOM.check_token(body_token):
+        resp.set_cookie(COOKIE_NAME, ROOM.cookie_for(body_token),
+                        max_age=COOKIE_DAYS * 86400, path=COOKIE_PATH,
+                        httponly=True, samesite="lax")
+    ACCESS.log(token, {"t": _now_iso(), "kind": "session",
+                       "event": "enter" if res["ok"] else "blocked",
+                       "reason": res.get("reason"), "fresh": res.get("fresh"),
+                       "ip": ip, "cid": cid[:12]})
+    return resp
+
+
+@app.post("/api/room/heartbeat")
+async def room_heartbeat(request: Request):
+    ip, cid, token = _ctx(request)
+    held = ROOM.touch(ip, cid)
+    return {"success": True, "held": held,
+            "status": _decorate(ROOM.status(ip, cid, token))}
+
+
+@app.post("/api/room/release")
+async def room_release(request: Request, payload: Optional[RoomReleaseReq] = None):
+    """页面关闭时用 sendBeacon 调用，让房间立即腾出来。
+
+    payload.gen 是这次占座的代数：刷新时旧页面的 beacon 可能比新页面的
+    enter 更晚到达，没有这个校验就会把刚坐下的新租约解掉。
+    """
+    ip, cid, token = _ctx(request)
+    gen = payload.gen if payload else None
+    freed = ROOM.release(ip, cid, gen)
+    ACCESS.log(token, {"t": _now_iso(), "kind": "session",
+                       "event": "release", "freed": freed, "gen": gen,
+                       "ip": ip, "cid": cid[:12]})
+    return {"success": True, "released": freed}
 
 
 @app.post("/api/client_log")
