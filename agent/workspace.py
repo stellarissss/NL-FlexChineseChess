@@ -352,13 +352,39 @@ def rollback_last() -> Tuple[bool, str]:
 
 
 def gc(keep: int = 12):
-    """清理旧构建，保留最近 keep 个。"""
+    """清理旧构建：保留最近 keep 个 + 永远保护 active / baseline / history 引用的 build。
+
+    ENG-P0-028（QA-LIVE-008 B3 事故）：旧实现只跳过 active → promote() 后新 build 顶上来，
+    把部署基线（release_build.py 写的 rel-… baseline）挤出「最近 keep 个」并被 rmtree；
+    随后 rollback_last() 的保险（目标目录必须存在）就永远回不到基线（chess1 停在黑白棋
+    交付 build，baseline 指向不存在的 rel-）。现在：
+      保护集合 = active.build ∪ baseline_build(info) ∪ history[*].build
+      —— 这几层「部署基线 / 回滚链」永不被 gc；
+      —— 其余按 mtime 从新到旧保留，使总数补足到 keep 个（保护数量多于 keep 时全留）。
+    promote / rollback_last 的语义不变（它们都保留 baseline 字段、history 里每项都带
+    baseline 标记），所以这里读的是同一份「引用关系」。
+    """
     try:
+        info = paths.read_active()
+        protected = set()
+        active = info.get("build") or ""
+        if active:
+            protected.add(str(active))
+        base = baseline_build(info)
+        if base:
+            protected.add(str(base))
+        for h in (info.get("history") or []):
+            if isinstance(h, dict) and h.get("build"):
+                protected.add(str(h["build"]))
         dirs = sorted([d for d in paths.BUILDS_DIR.iterdir() if d.is_dir()],
                       key=lambda d: d.stat().st_mtime, reverse=True)
-        active = paths.read_active().get("build")
-        for d in dirs[keep:]:
-            if d.name == active:
+        protected &= {d.name for d in dirs}
+        kept = len(protected)
+        for d in dirs:
+            if d.name in protected:
+                continue
+            if kept < keep:
+                kept += 1
                 continue
             shutil.rmtree(d, ignore_errors=True)
     except Exception:

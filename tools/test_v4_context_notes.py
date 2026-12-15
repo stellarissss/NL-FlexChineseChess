@@ -587,11 +587,245 @@ def t_eval_rule_tool_path():
           and ar.tool_log[-1]["ok"] is True, ar.tool_log[-1:])
 
 
+def t_eval_rule_guardrail():
+    """eval_rule 收敛护栏（ENG-P0-028 / QA-LIVE-008 B1）：软阈值 notice / 硬阈值软禁用 /
+    单 job 总配额 / 重复检测 / 非 eval 调用清零 / B7 留痕 a 非空。
+    且护栏只作用于 eval_rule —— validate / finish / 编辑类工具永远可用（不死锁）。"""
+    import agent.runtime as rt
+    from agent.runtime import EvalRuleGovernor
+
+    check("guard.constants_sane",
+          rt.EVAL_RULE_SOFT_STREAK == 10 and rt.EVAL_RULE_HARD_STREAK == 40
+          and rt.EVAL_RULE_TOTAL_QUOTA == 60 and rt.EVAL_RULE_DUP_STREAK == 3
+          and rt.EVAL_RULE_SOFT_STREAK < rt.EVAL_RULE_HARD_STREAK <= rt.EVAL_RULE_TOTAL_QUOTA,
+          (rt.EVAL_RULE_SOFT_STREAK, rt.EVAL_RULE_HARD_STREAK, rt.EVAL_RULE_TOTAL_QUOTA))
+
+    OK_RESULT = json.dumps({"ok": True, "scope": "opening", "side": "red", "value": 32})
+
+    # 1) 连续软阈值：前 9 次无 notice，第 10 次起返回体带 notice（仍是 ok=true 原结果）
+    g = EvalRuleGovernor()
+    last = ""
+    for i in range(9):
+        a = {"expr": {"var": f"x{i}"}}          # 不同 expr，避免触发重复拦截
+        assert g.before(a) is None
+        last = g.after(a, OK_RESULT)
+    p9 = json.loads(last)
+    check("guard.soft_no_notice_before_threshold", "notice" not in p9, p9)
+    a10 = {"expr": {"var": "x9"}}
+    blocked = g.before(a10)
+    last10 = g.after(a10, OK_RESULT)
+    p10 = json.loads(last10)
+    check("guard.soft_notice_appended",
+          blocked is None and p10.get("ok") is True and p10.get("value") == 32
+          and "notice" in p10 and "已连续自测 10 次" in p10["notice"]
+          and "validate" in p10["notice"] and "finish" in p10["notice"]
+          and "不要逐格穷举" in p10["notice"], p10)
+    check("guard.soft_notice_recorded",
+          g.streak == 10 and g.total == 10 and "立即 validate() → finish()" in g.last_notice,
+          (g.streak, g.total, g.last_notice[:60]))
+
+    # 2) 非 eval_rule 工具调用（编辑/patch/compile/validate）→ 连续计数清零（解除软阈值）
+    g.observe_other("patch_rules", writes=1)
+    check("guard.other_tool_resets_streak",
+          g.streak == 0 and g.dup_streak == 0 and g.total == 10 and g.last_key == "",
+          (g.streak, g.total))
+    a_after = {"expr": {"var": "x10"}}
+    check("guard.other_tool_allows_eval", g.before(a_after) is None, "still blocked")
+    no_notice = g.after(a_after, OK_RESULT)
+    check("guard.no_notice_after_reset", "notice" not in json.loads(no_notice), no_notice)
+
+    # 3) 连续硬阈值：40 连发 → 第 41 次起软禁用（ok=false、配额文案、不再求值）
+    g2 = EvalRuleGovernor()
+    for i in range(rt.EVAL_RULE_HARD_STREAK):
+        assert g2.before({"expr": {"var": f"y{i}"}}) is None
+        g2.after({"expr": {"var": f"y{i}"}}, OK_RESULT)
+    check("guard.hard_threshold_reached",
+          g2.streak == 40 and g2.total == 40 and g2.quota_exhausted(),
+          (g2.streak, g2.total))
+    b41 = g2.before({"expr": {"var": "y40"}})
+    jb = json.loads(b41) if b41 else {}
+    check("guard.hard_block_response",
+          jb.get("ok") is False and jb.get("blocked") is True
+          and "自测配额已用尽" in str(jb.get("error"))
+          and "validate() 并 finish()" in str(jb.get("error")), jb)
+    check("guard.hard_block_not_counted",
+          g2.total == 40 and g2.blocked_calls == 1, (g2.total, g2.blocked_calls))
+    # 非 eval 推进动作解除连续型软禁用（单个连续计数清零，总配额不重置）
+    g2.observe_other("write_file", writes=2)
+    check("guard.hard_block_lifted_by_edit",
+          g2.before({"expr": {"var": "y41"}}) is None and g2.total == 41 and g2.streak == 1,
+          (g2.total, g2.streak))
+    g2.after({"expr": {"var": "y41"}}, OK_RESULT)
+
+    # 4) 单 job 总配额 60：即使中间穿插编辑（连续计数清零），总量到 60 也不再放行
+    g3 = EvalRuleGovernor()
+    for round_ in range(6):
+        for i in range(10):
+            assert g3.before({"expr": {"var": f"z{round_}-{i}"}}) is None
+            g3.after({"expr": {"var": f"z{round_}-{i}"}}, OK_RESULT)
+        if round_ < 5:
+            g3.observe_other("patch_rules", writes=round_ + 1)
+    check("guard.total_quota_60_reached",
+          g3.total == 60 and g3.streak == 10, (g3.total, g3.streak))
+    bq = g3.before({"expr": {"var": "z-final"}})
+    jq = json.loads(bq) if bq else {}
+    check("guard.total_quota_blocks",
+          jq.get("ok") is False and "自测配额已用尽" in str(jq.get("error")), jq)
+    g3.observe_other("patch_rules", writes=99)
+    bq2 = g3.before({"expr": {"var": "z-final2"}})
+    check("guard.total_quota_not_reset_by_edit",
+          bq2 is not None and json.loads(bq2).get("ok") is False and g3.total == 60,
+          (g3.total, str(bq2)[:80]))
+
+    # 5) 重复检测：同一 (expr+bindings+scope) 第 3 次起直接返回 duplicate（不再求值）
+    g4 = EvalRuleGovernor()
+    same = {"expr": {"len": {"var": "pieces"}}, "bindings": {"s": "red"}, "scope": "opening"}
+    g4.before(same)
+    g4.after(same, OK_RESULT)
+    g4.before(same)
+    r2_ = g4.after(same, OK_RESULT)
+    check("guard.dup_first_two_normal",
+          "duplicate" not in json.loads(r2_) and g4.dup_streak == 2, g4.dup_streak)
+    dup = g4.before(same)
+    jd = json.loads(dup) if dup else {}
+    check("guard.duplicate_third_short_circuit",
+          jd.get("ok") is True and jd.get("duplicate") is True
+          and "同一表达式已求值多次" in str(jd.get("notice"))
+          and jd.get("value") == 32 and g4.duplicate_calls == 1, jd)
+    other = dict(same)
+    other["scope"] = "live"
+    check("guard.dup_key_includes_scope_bindings", g4.before(other) is None,
+          "wrongly treated as duplicate")
+
+    # 6) 运行时链路：护栏只拦 eval_rule；validate/finish/编辑永不被禁；被拦时不再实际求值
+    dispatched = []
+
+    async def fake_dispatch(ctx, name, args):
+        dispatched.append(name)
+        if name == "eval_rule":
+            return OK_RESULT
+        return "ok"
+
+    ar = rt.AgentRuntime()
+    orig_disp = rt.dispatch
+    rt.dispatch = fake_dispatch
+    try:
+        async def _pump():
+            for i in range(rt.EVAL_RULE_HARD_STREAK):
+                await ar._guarded_dispatch(None, "eval_rule", {"expr": {"var": f"q{i}"}})
+            blocked = await ar._guarded_dispatch(None, "eval_rule",
+                                                 {"expr": {"var": "q-final"}})
+            v = await ar._guarded_dispatch(None, "validate", {})
+            f_ = await ar._guarded_dispatch(None, "finish", {})
+            e = await ar._guarded_dispatch(None, "patch_rules", {"path": "defs.x"})
+            unblocked = await ar._guarded_dispatch(None, "eval_rule",
+                                                   {"expr": {"var": "q-after"}})
+            return blocked, v, f_, e, unblocked
+
+        blocked, v, f_, e, unblocked = asyncio.run(_pump())
+    finally:
+        rt.dispatch = orig_disp
+    n_eval = dispatched.count("eval_rule")
+    check("guard.runtime_blocks_eval_only",
+          json.loads(blocked).get("ok") is False and "自测配额已用尽" in blocked
+          and v == "ok" and f_ == "ok" and e == "ok"
+          and n_eval == rt.EVAL_RULE_HARD_STREAK + 1,
+          (blocked[:80], v, f_, e, n_eval))
+    check("guard.runtime_unblocked_after_edit",
+          json.loads(unblocked).get("ok") is True
+          and "duplicate" not in json.loads(unblocked), unblocked[:120])
+
+    # 7) B7 留痕：tool_log.a 带 expr 与结果摘要（截断），失败/被拦 ok=false
+    ar2 = rt.AgentRuntime()
+    ar2._note_tool("eval_rule", {"expr": {"len": {"var": "pieces"}}},
+                   json.dumps({"ok": True, "scope": "opening", "side": "red", "value": 32}))
+    t_ok = ar2.tool_log[-1]
+    check("guard.b7_note_has_expr_and_value",
+          t_ok["n"] == "eval_rule" and t_ok["ok"] is True
+          and "pieces" in t_ok["a"] and "ok=true" in t_ok["a"] and "value=32" in t_ok["a"],
+          t_ok)
+    long_expr = {"nested": {"and": [{"var": f"very_long_name_{i}"} for i in range(30)]}}
+    long_bind = {"s": "red", "k": "x" * 200}
+    ar2._note_tool("eval_rule", {"expr": long_expr, "bindings": long_bind}, OK_RESULT)
+    t_long = ar2.tool_log[-1]["a"]
+    check("guard.b7_note_truncated",
+          len(t_long) <= (rt.AgentRuntime.EVAL_RULE_ARG_MAX
+                          + rt.AgentRuntime.EVAL_RULE_RESULT_MAX + 8)
+          and "… → " in t_long and "ok=true value=32" in t_long,
+          (len(t_long), t_long[:80]))
+    ar2._note_tool("eval_rule", {"expr": {"len": {"var": "pieces"}}},
+                   json.dumps({"ok": False,
+                               "error": "eval_rule 自测配额已用尽（连续自测未推进规则）。" * 4}))
+    t_err = ar2.tool_log[-1]
+    check("guard.b7_note_error_and_ok_false",
+          t_err["ok"] is False and "ok=false" in t_err["a"]
+          and "自测配额已用尽" in t_err["a"] and len(t_err["a"]) <= 288, t_err)
+
+
+def t_gc_protects_baseline():
+    """gc 必须保护 active / baseline / history 引用的 build（ENG-P0-028 / QA-LIVE-008 B3）。"""
+    import agent.workspace as ws
+
+    tmp = Path(tempfile.mkdtemp(prefix="gc-protect-"))
+    builds = tmp / "builds"
+    builds.mkdir(parents=True)
+    rel_base = "rel-20261216-035356-448"
+    rel_old = "rel-20261216-010000-000"
+    names = [rel_base, rel_old] + [f"b{i:02d}" for i in range(14)]
+    t0 = time.time() - 10000
+    for i, n in enumerate(names):
+        d = builds / n
+        d.mkdir()
+        (d / "manifest.json").write_text(json.dumps({"id": n}), encoding="utf-8")
+        os.utime(d, (t0 + i * 10, t0 + i * 10))      # mtime 递增：rel_* 最旧，b13 最新
+    active_json = {
+        "build": "b13", "game": "xiangqi",
+        "baseline": rel_base,
+        "history": [
+            {"build": rel_base, "baseline": rel_base},
+            {"build": rel_old, "baseline": rel_base},
+            {"build": "b12", "baseline": rel_base},
+        ],
+        "version": "2.0.0-beta",
+    }
+    orig_bd = ws.paths.BUILDS_DIR
+    orig_read = ws.paths.read_active
+    orig_write = ws.paths.write_active
+    ws.paths.BUILDS_DIR = builds
+    ws.paths.read_active = lambda: dict(active_json)
+    try:
+        ws.gc(keep=6)
+        remaining = sorted(d.name for d in builds.iterdir() if d.is_dir())
+        check("gc.keeps_baseline_and_history",
+              {rel_base, rel_old, "b12", "b13"} <= set(remaining), remaining)
+        check("gc.trims_others_to_keep",
+              len(remaining) == 6 and "b00" not in remaining and "b01" not in remaining
+              and "b11" in remaining and "b10" in remaining, remaining)
+        check("gc.keeps_newest_non_protected",
+              set(remaining) == {rel_base, rel_old, "b12", "b13", "b11", "b10"}, remaining)
+        # gc 后 rollback_last 仍能踩到 history 里的层（目标目录存在、baseline 校验通过）
+        written = {}
+
+        def _write(d):
+            written.update(d)
+
+        ws.paths.write_active = _write
+        ok, msg = ws.rollback_last()
+        check("gc.rollback_still_works_after_gc",
+              ok is True and str(written.get("build")) == "b12"
+              and written.get("baseline") == rel_base, (ok, msg, written))
+    finally:
+        ws.paths.BUILDS_DIR = orig_bd
+        ws.paths.read_active = orig_read
+        ws.paths.write_active = orig_write
+
+
 def main() -> int:
     for fn in (t_storage, t_render_and_inject, t_writer_task, t_schedule,
                t_lifecycle_restart, t_lifecycle_rollback, t_noop_finish,
                t_budget_exhausted_no_publish, t_budget_and_tool_log,
-               t_eval_rule_tool_path):
+               t_eval_rule_tool_path, t_eval_rule_guardrail,
+               t_gc_protects_baseline):
         try:
             fn()
         except Exception as e:

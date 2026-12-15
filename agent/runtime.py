@@ -123,6 +123,158 @@ class ValidateLoopBreaker:
         return None
 
 
+# ── eval_rule 自测收敛护栏（ENG-P0-028 / QA-LIVE-008 B1）──────────────
+# 事故（QA-LIVE-008 · 12d72d0 回归）：新增的只读求值工具 eval_rule 放出来后，Agent
+# 在 compile_rules/validate 已通过后仍连续调用它（C1/C1b 的 job 截尾 200 条工具记录
+# 全部是 eval_rule、ok 全 true；C3 也 189 连调），直到时间/步数预算耗尽，从不调
+# finish；而正常的 C2/C2b 只用 4–5 次就 finish。工具本身没问题（算得对），缺的是
+# 「自测要有上限」的收敛护栏。
+# 设计（三层，只作用于 eval_rule，绝不禁用 validate / finish / 编辑类工具 → 不会死锁）：
+#   1) 连续软阈值 SOFT_STREAK=10：返回体内追加 notice（提示立刻 validate→finish）；
+#   2) 连续硬阈值 HARD_STREAK=40 或 单 job 总配额 TOTAL_QUOTA=60：软禁用 eval_rule
+#      —— 直接返回 ok=false 的配额文案、不再实际求值（不再烧 CPU/步数）；
+#      任何**非 eval_rule** 工具调用（编辑/patch/compile/validate…）或文件改动都会
+#      清零「连续」计数（连续型软禁用随之解除），但「总配额」不重置（单 job 硬顶）；
+#   3) 重复阈值 DUP_STREAK=3：同一 (expr+bindings+scope) 连续第 3 次起直接返回
+#      {"ok": true, "duplicate": true, ...} 不再求值（同一表达式多算没有新信息）。
+# 阈值取值理由：正常交付的 C2/C2b 用 4–5 次（有目的抽查）；10 次 = 2 倍正常量仍不打扰；
+# 40 次已远超任何「少量关键抽查」；60 次总配额给「改一轮→再自测」留余量（一轮 10 次
+# × 最多 6 轮），对 300 步 / 360s 预算都是可承受上限。
+EVAL_RULE_SOFT_STREAK = 10
+EVAL_RULE_HARD_STREAK = 40
+EVAL_RULE_TOTAL_QUOTA = 60
+EVAL_RULE_DUP_STREAK = 3
+
+EVAL_RULE_QUOTA_MSG = ("eval_rule 自测配额已用尽（连续自测未推进规则）。"
+                       "请立即 validate() 并 finish()；不要再调用 eval_rule。")
+EVAL_RULE_DUP_MSG = "同一表达式已求值多次，结果同上；请推进到 validate/finish"
+
+
+def eval_rule_key(args: Optional[Dict[str, Any]]) -> str:
+    """规范化 eval_rule 的调用身份：expr + bindings + scope（键序无关 JSON）。"""
+    a = args if isinstance(args, dict) else {}
+    try:
+        return json.dumps(
+            {"expr": a.get("expr"), "bindings": a.get("bindings") or {},
+             "scope": str(a.get("scope") or "opening").strip().lower()},
+            sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:
+        return repr(a)[:400]
+
+
+class EvalRuleGovernor:
+    """eval_rule 的收敛护栏：连续计数 / 单 job 总配额 / 重复检测。纯状态机，可单测。
+
+    用法（必须 before → dispatch → after 成对）：
+      · before(args)：在实际求值**之前**调用；返回非 None 表示已被拦下（该字符串
+        直接作为工具结果，不再 dispatch）。可能是配额耗尽（ok=false，软禁用）或
+        重复（ok=true, duplicate=true）。
+      · after(args, result)：求值返回后调用；推进/缓存并在达到软阈值时把 notice
+        塞进返回 JSON（模型看工具结果就知道该收敛）。
+      · observe_other(name, writes)：任何非 eval_rule 工具调用 / 文件写入后调用，
+        清零连续与重复计数（单 job 总配额 total 不重置）。
+    """
+
+    NOTICE_TEXT = ("已连续自测 {n} 次且规则未改（eval_rule 单 job 累计 {total}/{quota}）："
+                   "自测只需少量关键抽查，请立即 validate() → finish()；不要逐格穷举。")
+
+    def __init__(self, soft: int = EVAL_RULE_SOFT_STREAK, hard: int = EVAL_RULE_HARD_STREAK,
+                 quota: int = EVAL_RULE_TOTAL_QUOTA, dup: int = EVAL_RULE_DUP_STREAK):
+        self.soft = max(1, int(soft))
+        self.hard = max(1, int(hard))
+        self.quota = max(1, int(quota))
+        self.dup = max(2, int(dup))
+        self.reset()
+
+    def reset(self):
+        self.streak = 0            # 连续 eval_rule 次数（非 eval 调用 / 文件改动清零）
+        self.total = 0             # 单 job eval_rule 总调用（实际求值的），不随清零
+        self.dup_streak = 0        # 同一 key 连续重复次数
+        self.last_key = ""
+        self.last_notice = ""      # 最近一次 after() 注入的 notice（供 emit）
+        self.last_block = ""       # 最近一次 before() 拦截原因："quota" / "duplicate" / ""
+        self.blocked_calls = 0     # 被护栏拦下（未实际求值）的次数
+        self.duplicate_calls = 0   # 重复拦截次数
+        self._cached_key = ""
+        self._cached_value: Any = None
+        self._last_writes: Any = None
+
+    def quota_exhausted(self) -> bool:
+        """连续硬阈值或单 job 总配额到顶 → eval_rule 软禁用。"""
+        return self.streak >= self.hard or self.total >= self.quota
+
+    def before(self, args: Optional[Dict[str, Any]]) -> Optional[str]:
+        """求值前调用。返回非 None = 拦下（直接用该 JSON 作工具结果，不再求值）。"""
+        self.last_block = ""
+        key = eval_rule_key(args)
+        if self.quota_exhausted():
+            self.last_block = "quota"
+            self.blocked_calls += 1
+            return json.dumps({
+                "ok": False, "error": EVAL_RULE_QUOTA_MSG, "blocked": True,
+                "streak": self.streak, "total": self.total,
+                "hint": "直接 validate() 检查、再 finish() 发布；要改规则先用 patch_rules/write_file"
+                        "（改完连续计数清零，但单 job 总配额 60 次不重置）。",
+            }, ensure_ascii=False)
+        self.streak += 1
+        self.total += 1
+        if key == self.last_key:
+            self.dup_streak += 1
+        else:
+            self.last_key = key
+            self.dup_streak = 1
+        if self.dup_streak >= self.dup:
+            self.last_block = "duplicate"
+            self.duplicate_calls += 1
+            payload: Dict[str, Any] = {
+                "ok": True, "duplicate": True, "notice": EVAL_RULE_DUP_MSG,
+                "streak": self.streak, "total": self.total,
+            }
+            if self._cached_key == key and self._cached_value is not None:
+                payload["value"] = self._cached_value
+            return json.dumps(payload, ensure_ascii=False, default=str)
+        return None
+
+    def after(self, args: Optional[Dict[str, Any]], result: Any) -> Any:
+        """求值后调用：缓存结果；连续次数 ≥ soft 时在返回 JSON 里追加 notice。"""
+        self.last_notice = ""
+        payload = None
+        if isinstance(result, str):
+            try:
+                payload = json.loads(result)
+            except Exception:
+                payload = None
+        if isinstance(payload, dict):
+            self._cached_key = eval_rule_key(args)
+            if payload.get("ok") and "value" in payload:
+                self._cached_value = payload.get("value")
+        if self.streak >= self.soft:
+            self.last_notice = self.NOTICE_TEXT.format(
+                n=self.streak, total=self.total, quota=self.quota)
+            if isinstance(payload, dict):
+                payload["notice"] = self.last_notice
+                payload["streak"] = self.streak
+                payload["eval_rule_total"] = self.total
+                return json.dumps(payload, ensure_ascii=False, default=str)
+            return str(result) + " " + self.last_notice
+        return result
+
+    def observe_other(self, name: str = "", writes: Any = None) -> None:
+        """非 eval_rule 工具调用（或任意文件写入）后调用：清零连续/重复计数。
+
+        连续计数只反映「没有推进动作的裸自测」；一旦有编辑 / patch / compile /
+        validate 等推进动作，或 ctx.writes 变化（任何文件改动），连续计数即清零。
+        单 job 总配额（total）**不**清零。
+        """
+        self.streak = 0
+        self.dup_streak = 0
+        self.last_key = ""
+        self._cached_key = ""
+        self._cached_value = None
+        if writes is not None:
+            self._last_writes = writes
+
+
 class PublishError(RuntimeError):
     """发布后自检不通过 —— 已自动回滚，需要 Agent 继续修。"""
 
@@ -158,6 +310,8 @@ class AgentRuntime:
         # D2/D3：本次发布的客观变更清单（按 id 的 type/name 等字段变化 + 规则配置）。
         # 只用于告警与展示，绝不参与回滚/中断判定。
         self.objective_diff: List[Dict[str, Any]] = []
+        # ENG-P0-028（QA-LIVE-008 B1）：eval_rule 自测收敛护栏（每 job 重置）。
+        self._eval_guard = EvalRuleGovernor()
 
     # ── 事件 ──
     def emit(self, kind: str, text: str, detail: str = ""):
@@ -201,14 +355,70 @@ class AgentRuntime:
         self.logs.clear()
 
     # ── 工具调用留痕（只用于事后诊断，不参与任何判定）──
+    TOOL_ARG_MAX = 80            # 其它工具的参数摘要上限（既有口径）
+    EVAL_RULE_ARG_MAX = 160      # eval_rule 参数摘要（expr+bindings+scope）上限
+    EVAL_RULE_RESULT_MAX = 120   # eval_rule 结果摘要（ok/value 或 error）上限
+
+    @classmethod
+    def _eval_rule_note(cls, args: Any, result: str) -> str:
+        """eval_rule 的 tool_log.a = 参数摘要（≤160）+ 结果摘要（≤120）（ENG-P0-028 B7）。
+
+        QA-LIVE-008 B7：旧实现 a 只截 goal/path/name → eval_rule 的 a 恒为空串，
+        事后说不清它反复在算哪些表达式。这里同时记「算了什么（expr+bindings+scope）」
+        与「算出什么 / 报什么错（ok、value 或 error）」，并做长度截断，避免 tools[]
+        （最多 200 条）把 last_job.json / recent_jobs 撑大。
+        """
+        a = args if isinstance(args, dict) else {}
+        try:
+            atext = json.dumps(
+                {"expr": a.get("expr"), "bindings": a.get("bindings") or {},
+                 "scope": str(a.get("scope") or "opening").strip().lower()},
+                ensure_ascii=False, default=str, sort_keys=True)
+        except Exception:
+            atext = str(a)
+        rsum = ""
+        try:
+            p = json.loads(result)
+        except Exception:
+            p = None
+        if isinstance(p, dict):
+            if p.get("ok"):
+                if p.get("duplicate"):
+                    rsum = "ok=true duplicate"
+                elif p.get("truncated"):
+                    rsum = f"ok=true truncated value_chars={p.get('value_chars')}"
+                else:
+                    rsum = "ok=true value=" + json.dumps(
+                        p.get("value"), ensure_ascii=False, default=str)
+            else:
+                rsum = "ok=false " + str(p.get("error") or "")
+        else:
+            rsum = str(result or "")
+        if len(atext) > cls.EVAL_RULE_ARG_MAX:
+            atext = atext[:cls.EVAL_RULE_ARG_MAX] + "…"
+        if len(rsum) > cls.EVAL_RULE_RESULT_MAX:
+            rsum = rsum[:cls.EVAL_RULE_RESULT_MAX] + "…"
+        return f"{atext} → {rsum}"
+
     def _note_tool(self, name: str, args: Any, result: Any, who: str = "") -> None:
         try:
             r = result if isinstance(result, str) else str(result)
             ok = not (r.startswith("ERROR") or r.startswith("FAILED"))
+            if name == "eval_rule":
+                try:
+                    j = json.loads(r)
+                    if isinstance(j, dict) and j.get("ok") is False:
+                        ok = False      # 求值失败 / 被护栏拦下（配额耗尽）
+                except Exception:
+                    pass
             lbl = (who + ":" + name) if who else name
+            if name == "eval_rule":
+                a = self._eval_rule_note(args or {}, r)
+            else:
+                a = self._snippet({"name": name, "args": args or {}})[:self.TOOL_ARG_MAX]
             self.tool_log.append({
                 "n": lbl, "ok": ok,
-                "a": self._snippet({"name": name, "args": args or {}})[:80],
+                "a": a,
             })
             if len(self.tool_log) > 400:
                 self.tool_log = self.tool_log[-250:]
@@ -338,6 +548,7 @@ class AgentRuntime:
         self.tool_log = []
         self.last_tool_error = ""
         self.validations = []
+        self._eval_guard = EvalRuleGovernor()   # ENG-P0-028：每个 job 独立计数
         self.steps = 0
         self.started_at = time.time()
         self.finished_at = 0.0
@@ -515,6 +726,28 @@ class AgentRuntime:
                                      think=think, effort=effort,
                                      retries=1, timeout=min(120.0, remain))
 
+    async def _guarded_dispatch(self, ctx: ToolContext, name: str,
+                                args: Dict[str, Any]) -> str:
+        """eval_rule 走收敛护栏（ENG-P0-028 / QA-LIVE-008 B1），其余工具原样分发。
+
+        护栏只作用于 eval_rule：validate / finish / 编辑类工具永远可用（不会死锁）。
+        """
+        guard = self._eval_guard
+        if name == "eval_rule":
+            blocked = guard.before(args)
+            if blocked is not None:
+                why = "重复表达式" if guard.last_block == "duplicate" else "自测配额用尽"
+                self.emit("warn", f"eval_rule 护栏拦截（{why}）", blocked[:160])
+                return blocked
+            r = await dispatch(ctx, name, args)
+            r = guard.after(args, r)
+            if guard.last_notice:
+                self.emit("warn", f"eval_rule 连续自测 {guard.streak} 次",
+                          guard.last_notice[:160])
+            return r
+        guard.observe_other(name, getattr(ctx, "writes", None))
+        return await dispatch(ctx, name, args)
+
     async def _run_tool(self, ctx: ToolContext, call: Dict[str, Any]) -> str:
         name = call["name"]
         if name == "spawn_workers":
@@ -523,7 +756,7 @@ class AgentRuntime:
             self.emit("check", "开始校验构建")
         if name == "finish":
             self.emit("check", "校验并发布")
-        r = await dispatch(ctx, name, call.get("args") or {})
+        r = await self._guarded_dispatch(ctx, name, call.get("args") or {})
         self._note_tool(name, call.get("args") or {}, r)
         if name == "compile_rules":
             ok_c = bool(getattr(ctx, "last_compile_ok", False))
@@ -591,7 +824,7 @@ class AgentRuntime:
                 if not calls:
                     break
                 for c in calls:
-                    r = await dispatch(ctx, c["name"], c.get("args") or {})
+                    r = await self._guarded_dispatch(ctx, c["name"], c.get("args") or {})
                     self._note_tool(c["name"], c.get("args") or {}, r, who=str(wid))
                     if c["name"] == "compile_rules":
                         ok_c = bool(getattr(ctx, "last_compile_ok", False))
