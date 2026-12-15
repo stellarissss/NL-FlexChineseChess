@@ -233,11 +233,17 @@ class View:
             self._regions[key] = hit
         return hit
 
-    def ray(self, pos: Any, direction: Any, max_steps: Any = None) -> List[List[int]]:
-        """沿方向走到棋盘边；**遇到第一个棋子后把它也纳入并停止**。
+    def ray(self, pos: Any, direction: Any, max_steps: Any = None,
+            pass_through: bool = False) -> List[List[int]]:
+        """沿方向走到棋盘边。
 
-        返回经过的格子列表（含被占据的那一格）。「被挡在那里」还是
-        「吃掉它」由表达式自己决定（见 game.json 的 move.* 定义）。
+        - 默认（pass_through=False）：**遇到第一个棋子后把它也纳入并停止**。
+          返回经过的格子列表（含被占据的那一格）。「被挡在那里」还是
+          「吃掉它」由表达式自己决定（见 game.json 的 move.* 定义）。
+        - pass_through=True：**穿透棋子**，返回整条射线上的所有格子，只受
+          棋盘边界与 max_steps 限制。用于「沿整条直线统计连续同色子」这类
+          几何需求（五子棋连珠、黑白棋夹子、车炮线扫等），不必自己拆成一格
+          一格再拼。默认值保持旧语义，象棋 move.ray 的「撞首子即停」不受影响。
         """
         if not (isinstance(pos, (list, tuple)) and len(pos) == 2):
             return []
@@ -258,7 +264,7 @@ class View:
         while 0 <= cx < width and 0 <= cy < height:
             out.append([cx, cy])
             step += 1
-            if (cx, cy) in by_pos:
+            if (cx, cy) in by_pos and not pass_through:
                 break                      # 撞到棋子：纳入该格并停止
             if limit is not None and step >= limit:
                 break

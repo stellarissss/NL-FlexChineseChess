@@ -64,9 +64,25 @@ print(f"中局：棋谱 {len(st.get('move_history') or [])} 步，阵亡 {len(de
 
 # ── 2. 模拟 Agent「再给我五个傻」：只往初始布局（game.json setup）里加 10 枚 ──
 init = copy.deepcopy(s.engine.game["setup"]["pieces"])
-occupied_xy = {(p["position"][0], p["position"][1]) for p in st["pieces"] if p.get("is_alive") is not False}
-occupied_xy |= {(p["position"][0], p["position"][1]) for p in init}
-free = [(x, y) for y in range(10) for x in range(9) if (x, y) not in occupied_xy]
+# 测试卫生（偶发假失败修复）：随机对局里阵亡棋子可能正好躺在 setup 格上，
+# 或新棋子被安排到阵亡格上 —— adopt 对「目标格被尸位占住」按「就近安置 / moved」
+# 处理是**合法设计**（第 4 节专门验证它）。但那会让本节「既有棋子按新布局就位 /
+# repositioned 计数一致」的断言随 AI 轨迹偶发失败（影响面与产品缺陷无关）。
+# 所以这里先把压在 setup 格上的阵亡棋子挪到空位，再从「不含任何棋子/摆子」的
+# 空格里选新棋子的摆子格，保证本节只考察「无占位冲突」的纯布局变更。
+alive_xy = {(p["position"][0], p["position"][1])
+            for p in st["pieces"] if p.get("is_alive") is not False}
+setup_xy = {(p["position"][0], p["position"][1]) for p in init}
+used_xy = set(alive_xy) | set(setup_xy)
+for p in st["pieces"]:
+    if p.get("is_alive") is False and p.get("position"):
+        xy = (p["position"][0], p["position"][1])
+        if xy in setup_xy:
+            ny = next((x, y) for y in range(10) for x in range(9)
+                      if (x, y) not in used_xy)
+            p["position"] = [ny[0], ny[1]]
+            used_xy.add(ny)
+free = [(x, y) for y in range(10) for x in range(9) if (x, y) not in used_xy]
 for i in range(5):
     init.append({"id": f"r_silly_{i+1}", "type": "soldier", "side": "red",
                  "position": list(free[i]), "name": "傻"})

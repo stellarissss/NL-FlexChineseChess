@@ -21,6 +21,7 @@ import copy
 import json
 import random
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -84,6 +85,113 @@ def _actable(eng, state) -> list:
         cur = state.get("current_turn")
         sides = [cur] if cur else []
     return sides
+
+
+def opening_terminal_errors(eng, state) -> list:
+    """「开局即终局」硬校验：new_state() 不得已经结束 / 已经满足胜负条件。
+
+    2026-12 线上事故（QA-LIVE-002 C2 黑白棋）：goal.when 里的「终局判据」
+    （othello.over）因谓词写反在开局就恒真，走一手就判红胜；而校验只看
+    「能不能走」，一路放行。这里在开局局面直接评一次 goal：只要 new_state()
+    返回时 game_status 已是 ended，或任一胜负/和棋条件已经成立，就硬拦。
+    """
+    errs = []
+    if not isinstance(state, dict):
+        return errs
+    gs = state.get("game_status") or {}
+    if isinstance(gs, dict) and gs.get("state") == "ended":
+        errs.append(
+            "开局即终局：new_state() 直接返回 state=ended"
+            f"（winner={gs.get('winner')!r}, win_condition={gs.get('win_condition')!r}）："
+            "开局必须是 playing。请检查 new_state 里的初始摆子/回合开始效果是否把胜负判掉了。")
+        return errs
+    fn = getattr(eng, "evaluate_goals", None)
+    if not callable(fn):
+        return errs
+    try:
+        sides = list(getattr(eng, "sides", None) or [state.get("current_turn") or "red"])
+    except Exception:
+        sides = [state.get("current_turn") or "red"]
+    deadline = time.time() + 2.0
+    for actor in sides:
+        if time.time() > deadline:
+            break
+        try:
+            out = fn(state, actor=actor)
+        except Exception:
+            continue
+        if out:
+            errs.append(
+                "开局即终局：new_state() 不做任何动作就已经满足终局条件"
+                f"（section={out.get('section')!r}, winner={out.get('winner')!r}, "
+                f"win_condition={out.get('win_condition')!r}, 求解侧={actor!r}）。"
+                "常见原因：goal.win/lose/draw 的 when 在空局面/初始摆子上恒真，"
+                "或「判终局」的 defs 写反了（例如无合法动作/已结束这类谓词开局就返回 true）。"
+                "请修正 goal.when 或 setup 摆子，让开局是 playing。")
+            break
+    return errs
+
+
+def stuck_hints(eng, state, sides) -> str:
+    """「对局卡死」的可行动作诊断建议（只读、纯静态，不改变判定）。
+
+    2026-12 线上事故（QA-LIVE-002 N1）：五子棋草稿实际是把 interaction 留在
+    move（空 setup 又没棋子）导致 0 合法动作，但报错只说「该方棋子全部动不了 /
+    ai_action 也不代走」，Agent 读不懂该查哪里，反复翻 validate/engine 直到
+    撞上步数上限。这里按「候选动作是否有 / 交互方式 / 兵种 place 配置」给出
+    可直接执行的检查清单。
+    """
+    hints = []
+    try:
+        inter = str(getattr(eng, "interaction", "") or "")
+        rules = getattr(eng, "rules", None)
+        pieces = getattr(rules, "pieces", None) or {}
+        try:
+            place_types = [t for t, p in pieces.items() if getattr(p, "place", False)]
+        except Exception:
+            place_types = []
+        alive = [p for p in (state.get("pieces") or [])
+                 if isinstance(p, dict) and p.get("is_alive", True)]
+        if not alive and inter != "place":
+            hints.append(
+                f"开局没有任何棋子且 interaction={inter!r}（不是 place）："
+                '落子类棋种必须在 game.json 顶层写 interaction: "place"，并给落子兵种写 '
+                "place: true（place_targets 省略=全盘空格）。")
+        elif inter == "place" and not place_types:
+            hints.append(
+                "interaction=place 但没有任何兵种声明 place: true → 落子动作集为空；"
+                "请在 pieces.<type> 里加 place: true（可用 place_targets 限定落点）。")
+        # 行动点预算为 0：legal_actions 会在 steps_remaining<=0 时直接返回空
+        ts = state.get("turn_steps") if isinstance(state.get("turn_steps"), dict) else {}
+        try:
+            allowed = int(ts.get("allowed", 1) or 0)
+        except (TypeError, ValueError):
+            allowed = 1
+        if sides and ts.get("side") == sides[0] and allowed <= 0:
+            hints.append(
+                "本回合行动点 allowed=0（legal_actions 在剩余步数 <=0 时直接返回空）："
+                "检查 turn.action_points 是否被写成 0 / 随机表达式掷出 0。")
+            cand = None
+        else:
+            cand = None
+            if hasattr(eng, "candidate_actions"):
+                try:
+                    cand = eng.candidate_actions(state, side=(sides[0] if sides else None))
+                except Exception:
+                    cand = None
+        if isinstance(cand, list):
+            if len(cand) == 0:
+                hints.append(
+                    "candidate_actions 也是 0：检查 setup 是否漏摆棋子（空盘 + 走子玩法必卡）、"
+                    "pieces.<type>.moves 是否为空、place_targets 是否恒返回空"
+                    "（引用了不存在的 def / 空区域）或棋子被区域/阻挡规则全部钉死。")
+            else:
+                hints.append(
+                    f"candidate_actions 有 {len(cand)} 个动作却被 legal_actions 过滤为 0："
+                    "检查 turn.legal 表达式（动作合法性最后一道过滤器）是否写反或恒假。")
+    except Exception:
+        pass
+    return ("可行动作诊断建议：" + "；".join(hints)) if hints else ""
 
 
 def _where(state, action) -> str:
@@ -380,6 +488,10 @@ def main() -> int:
                     errors.append(f"棋子 {p.get('id')} 坐标越界: {pos}")
                     break
 
+    # ── 开局即终局硬校验：new_state() 已经 ended / 已满足胜负条件 ──
+    if not errors:
+        errors.extend(opening_terminal_errors(eng, state))
+
     # ── 开局签名：每种棋子开局有多少合法走法（多种子聚合） ──
     # 这是「配置改了但引擎没生效」的照妖镜。随机设计下每个种子结果可能不同，
     # 取多次采样的最小值——某种子下为 0，说明存在「这种棋子完全动不了」的局面。
@@ -519,10 +631,12 @@ def main() -> int:
                         if cand:
                             sides_ai.append((s, cand))
                     if not sides_ai:
-                        errors.append(
+                        msg = (
                             f"对局卡死：可行动方 {sides or '无'} 无任何合法动作，"
                             "ai_action 也不代走（该方棋子全部动不了）。若某类棋子设计为"
                             "「玩家不可操作」，必须让 ai_action 在轮到该方时代走。")
+                        hint = stuck_hints(eng, state, sides)
+                        errors.append(msg + ("\n" + hint if hint else ""))
                         break
                     s, a = random.choice(sides_ai)
                     a = dict(a)
@@ -593,6 +707,14 @@ def main() -> int:
                   "tick_calls": tick_calls, "tick_changes": tick_changes})
     if plies > 0 and applied == 0 and not errors and stats.get("initial_pieces", 0) > 0:
         warnings.append("随机对局未产生任何有效动作，请确认 legal_actions 是否为空")
+    if plies > 0 and not errors:
+        gs = state.get("game_status") or {}
+        if gs.get("state") == "ended" and applied <= 1 and gs.get("winner"):
+            warnings.append(
+                f"对局第 {max(applied, 1)} 手就分出胜负（winner={gs.get('winner')!r}, "
+                f"win_condition={gs.get('win_condition')!r}）：请确认胜负条件没有在开局/首手就"
+                "过度容易成立（例如判终局谓词恒真），开局必须是 playing。")
+
     if caps["realtime"] and tick_calls and not tick_changes:
         warnings.append(
             f"声明了实时（realtime.tick_hz={caps['tick_hz']:g}）但 {tick_calls} 次 tick 都没有"

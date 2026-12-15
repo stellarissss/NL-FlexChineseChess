@@ -96,9 +96,12 @@ def main(argv=None) -> int:
     for diff in ("easy", "medium", "hard"):
         rows.append(bench_game(ROOT / XL[0], "xiangqi", diff, args.plies))
     if args.fixtures:
-        from v4_fixtures import FIXTURES
-        for name in FIXTURES:
-            g = FIXTURES[name]()
+        from v4_fixtures import FIXTURES, gomoku_game
+        # 额外覆盖 19×19 大分支落子类（QA-LIVE-002 C1b：该尺寸曾出现 >1s）
+        fixtures = dict(FIXTURES)
+        fixtures["gomoku19"] = lambda: gomoku_game(19)
+        for name in fixtures:
+            g = fixtures[name]()
             tmp = ROOT / "runtime" / f"_bench_{name}.json"
             tmp.parent.mkdir(parents=True, exist_ok=True)
             tmp.write_text(json.dumps(g, ensure_ascii=False), encoding="utf-8")

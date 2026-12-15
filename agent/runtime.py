@@ -13,8 +13,9 @@ from agent import prompts
 from agent import context_notes
 from agent.llm import CLIENT, LLMError
 from agent.tools import TOOLS, FastPathState, ToolContext, dispatch, is_fast_path
-from agent.validate import (alive_type_counts, classify_validation_errors,
-                            live_type_mismatch, run_validation)
+from agent.validate import (alive_type_counts, check_engine,
+                            classify_validation_errors, live_type_mismatch,
+                            run_validation)
 from agent.workspace import (CORE_ITEMS, Build, create_build, gc, promote,
                              rollback_last)
 from core import paths
@@ -34,8 +35,11 @@ FIRST_TURN_EFFORT = get_first_turn_effort()
 
 HARD_BUDGET = 360.0          # 玩家指令的硬上限（秒）
 RESERVE_FOR_DELIVERY = 22.0  # 留给校验与发布
-MAX_ORCH_STEPS = 80          # 步数护栏：历史实测时间预算才是真瓶颈（56 步 ~110s 就耗尽），
-                             # 放宽步数、仍由 HARD_BUDGET 兜底，避免「还有时间却没步数」
+MAX_ORCH_STEPS = 150         # 步数护栏：历史实测时间预算才是真瓶颈（56 步 ~110s 就耗尽），
+                             # 放宽步数、仍由 HARD_BUDGET 兜底，避免「还有时间却没步数」。
+                             # 2026-12 QA-LIVE-002 复盘：80 步被撞顶 4 次（C1/C3/N1/N4），
+                             # 80 步只花 60–77s（HARD_BUDGET=360s 还有大量余量），
+                             # 上调到 150 步让「时间」而不是「步数」成为唯一瓶颈。
 MAX_WORKER_STEPS = 12
 MAX_WORKERS = 4
 
@@ -352,27 +356,15 @@ class AgentRuntime:
 
             if not ctx.finished:
                 over_time = time.time() > self.deadline - RESERVE_FOR_DELIVERY
-                if over_time:
-                    self.emit("warn", "时间到，尝试交付已完成部分")
-                else:
-                    self.emit("warn", f"步数用尽（{MAX_ORCH_STEPS} 步），交付已完成部分")
-                changed = self.build.changed_files()
-                if changed:
-                    res = await self._validate(self.build, self.game_id)
-                    if res.get("ok"):
-                        self.game_id = _pick_game(self.build, self.game_id)
-                        head = "已按时间预算交付" if over_time else "已交付当前进度"
-                        detail = ctx.summary.strip() or (
-                            f"{head}（{len(changed)} 个文件）："
-                            + "、".join(changed[:4]) + ("…" if len(changed) > 4 else "")
-                            + "；校验通过，已发布生效。")
-                        await self._publish(session, detail)
-                        self.state = "done"
-                        self.finished_at = time.time()
-                        return
+                reason = "时间预算用尽" if over_time else f"步数用尽（{MAX_ORCH_STEPS} 步）"
+                # 默认不发布（ENG-P0-015）：步数/时间耗尽的「已交付当前进度」兜底发布
+                # 曾把没做完的版本以 job=done 发到线上并写上下文笔记（QA-LIVE-002 C1：
+                # 五子棋连五判胜未实现却「校验通过，已发布生效」）。现在一律不发布：
+                # 不发 build / 不写笔记 / 不入回滚栈，当前版本保持不变，job 记 error。
                 self.state = "error"
-                self.error = "未能在预算内完成可交付的改动"
-                self.emit("error", self.error)
+                self.error = (f"未能在预算内完成可交付的改动（{reason}；"
+                              "本轮改动未发布，当前版本保持不变）")
+                self.emit("error", "预算耗尽，本轮改动未发布", self.error)
                 self.finished_at = time.time()
                 return
 
@@ -524,11 +516,44 @@ class AgentRuntime:
                 ctx.finished = False
                 return f"ERROR: 棋种 {ctx.target_game} 不存在（缺少 games/{ctx.target_game}/engine.py）"
             self.game_id = ctx.target_game
+        # 无改动轮（探针/问答型指令）：没有任何文件变化 → 不校验、不发布、
+        # 不写笔记、不入回滚栈。2026-12 QA-LIVE-002 实案：探针轮 finish 也会
+        # push 同内容 build + 写一条「本轮改动：无」的笔记，既污染回滚栈又稀释
+        # 上下文笔记信号。这里直接返回「无变化」，把本轮结论放在 summary 里。
+        try:
+            changed = self.build.changed_files()
+        except Exception:
+            changed = []
+        if not changed:
+            self.summary = ctx.summary or "本轮没有修改任何文件"
+            self.validation = {"ok": True, "errors": [], "warnings": [],
+                               "stats": {}, "ms": 0, "no_change": True}
+            self.emit("info", "本轮没有文件改动：不发布新版本、不写笔记、不入回滚栈",
+                      self.summary[:160])
+            ctx.finished = True
+            return ("OK 无变化：本轮没有修改任何文件，未校验/未发布/未写笔记/未入回滚栈"
+                    "（当前版本保持不变）。")
         if fast:
             # 编译门禁已在 compile_rules / tools.finish 守过（last_compile_ok is True）；
-            # 这里只省掉慢速 deep validate（check_python/configs/engine/http 等），
-            # 绝不省编译。空 stats 对 _publish 安全：它全程用 stats.get(...)。
-            res = {"ok": True, "stats": {}, "errors": [], "warnings": []}
+            # 这里仍省掉慢速 deep validate（check_python/check_configs/HTTP 冒烟等），
+            # **但绝不跳过规则自检**（ENG-P0-014 补漏）：
+            # fast 通道的前提就是 rules_modified（game.json 等 SSOT 被改过），而
+            # 「开局即终局」「第 1 手就分出胜负」这类胜负条件缺陷只有跑引擎自检
+            # （tools/selftest.py）才看得出——旧实现直接 res={"ok":True} 放行，
+            # 等于给硬校验开了后门。这里复用 check_engine（同一份 selftest，实测
+            # ≈1.4s），把 errors/warnings/stats 并入 self.validation；失败走与
+            # 非 fast 路径完全相同的 FAILED 分支（不发布）。
+            try:
+                eng = await asyncio.to_thread(check_engine, self.build, self.game_id)
+            except Exception as e:
+                eng = {"ok": False, "errors": [f"快速通道规则自检执行失败: {e}"],
+                       "warnings": [], "stats": {}}
+            eng_errs = list(eng.get("errors") or [])
+            eng_warns = list(eng.get("warnings") or [])
+            eng_ok = bool(eng.get("ok")) and not eng_errs
+            res = {"ok": eng_ok, "errors": eng_errs, "warnings": eng_warns,
+                   "stats": eng.get("stats") or {}, "ms": 0,
+                   "fast_rule_check": True}
             self.validation = res
         else:
             res = await self._validate(self.build, self.game_id)
@@ -547,10 +572,24 @@ class AgentRuntime:
         except PublishError as e:
             ctx.finished = False
             return f"FAILED: {e}"
-        return ("OK 已发布（快速通道：仅字段值替换，跳过全量校验）" if fast
-                else "OK 已发布，页面将自动刷新")
+        if fast:
+            msg = "OK 已发布（快速通道：仅字段值替换，规则自检已通过）"
+            if res.get("warnings"):
+                msg += "\n⚠ 校验告警（请确认与本次改动无关或为有意设计）：\n" + "\n".join(
+                    f"- {w}" for w in res.get("warnings") or [])
+            return msg
+        return "OK 已发布，页面将自动刷新"
 
     async def _publish(self, session, summary: str):
+        # 兜底：没有任何文件改动就不发布（不 promote / 不写笔记 / 不入回滚栈）。
+        # 调用方（_finish / 步数兜底路径）都已先判 changed_files，这里再守一道，
+        # 防止探针/无改动轮污染构建栈与笔记。
+        try:
+            if not self.build.changed_files():
+                self.emit("info", "没有文件改动：跳过发布（不写笔记、不入回滚栈）")
+                return
+        except Exception:
+            pass
         need_restart = False
         try:
             need_restart = self.build.needs_restart()

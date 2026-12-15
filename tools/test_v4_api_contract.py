@@ -203,9 +203,151 @@ def t_place_game(client: TestClient):
           st4.get("current_turn"))
 
 
+def t_agent_undo_baseline(client: TestClient):
+    """回滚栈基线语义（QA-LIVE-002 事故：undo 无校验 pop → 退回旧 build）。
+
+    规则：/api/agent/undo 只允许回到「本部署基线之后由 AI 修改产生的 build」；
+    当前就是基线时拒绝（没有可撤回的修改）；部署前旧 build 永不可达。
+    """
+    import agent.workspace as ws
+    from agent.workspace import Build
+    from core import paths
+
+    # 造一个可用的基线 build（完整 games/xiangqi 副本），再复制出 AI 修改构建
+    install_build("b-dep")
+    for bid in ("b-ai1", "b-ai2"):
+        dst = RT / "builds" / bid
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(RT / "builds" / "b-dep", dst)
+
+    # 旧式 active.json（没有 baseline 字段）+ history 里压着部署前旧构建
+    paths.write_active({"build": "b-dep", "game": "xiangqi", "ts": 0,
+                        "history": [{"build": "b-old-pre", "game": "xiangqi", "ts": 0}]})
+    ok, msg = ws.rollback_last()
+    check("rollback.legacy_no_baseline_refused", ok is False and "没有可撤回" in msg, msg)
+
+    # 当前 = 基线（显式 baseline）→ 拒绝；旧历史不被弹出
+    paths.write_active({"build": "b-dep", "game": "xiangqi", "ts": 0, "baseline": "b-dep",
+                        "history": [{"build": "b-old-pre", "game": "xiangqi", "ts": 0}]})
+    r = client.post("/api/agent/undo").json()
+    check("rollback.baseline_refused_http",
+          r.get("success") is False and "没有可撤回" in (r.get("message") or ""), r)
+    check("rollback.baseline_keeps_old_history_untouched",
+          paths.read_active().get("build") == "b-dep", paths.read_active().get("build"))
+
+    # 基线之上发布两层 → 逐级撤回：b-ai2 → b-ai1 → b-dep → 拒绝
+    paths.write_active({"build": "b-dep", "game": "xiangqi", "ts": 0,
+                        "baseline": "b-dep", "history": []})
+    ws.promote(Build("b-ai1", RT / "builds" / "b-ai1"), "xiangqi")
+    ws.promote(Build("b-ai2", RT / "builds" / "b-ai2"), "xiangqi")
+    a1 = paths.read_active()
+    check("rollback.promote_keeps_baseline", a1.get("baseline") == "b-dep", a1)
+    ok1, m1 = ws.rollback_last()
+    check("rollback.step1_back_to_ai1", ok1 is True and paths.read_active().get("build") == "b-ai1",
+          (m1, paths.read_active().get("build")))
+    ok2, m2 = ws.rollback_last()
+    check("rollback.step2_back_to_baseline",
+          ok2 is True and paths.read_active().get("build") == "b-dep", (m2, m1))
+    ok3, m3 = ws.rollback_last()
+    check("rollback.step3_after_baseline_refused",
+          ok3 is False and "没有可撤回" in m3 and paths.read_active().get("build") == "b-dep", m3)
+
+    # HTTP 路径：AI 修改后撤回成功（并把当前 build 退回基线）
+    paths.write_active({"build": "b-ai1", "game": "xiangqi", "ts": 0, "baseline": "b-dep",
+                        "history": [{"build": "b-dep", "game": "xiangqi", "ts": 0,
+                                     "baseline": "b-dep"}]})
+    r_ok = client.post("/api/agent/undo").json()
+    check("rollback.http_undo_ai_build_ok",
+          r_ok.get("success") is True and paths.read_active().get("build") == "b-dep",
+          (r_ok, paths.read_active().get("build")))
+    r_again = client.post("/api/agent/undo").json()
+    check("rollback.http_second_undo_refused",
+          r_again.get("success") is False and paths.read_active().get("build") == "b-dep",
+          r_again)
+
+    # 不会退到部署前旧 build：history 里混入旧层也弹不到它
+    paths.write_active({"build": "b-ai1", "game": "xiangqi", "ts": 0, "baseline": "b-dep",
+                        "history": [{"build": "b-old-pre", "game": "xiangqi", "ts": 0},
+                                    {"build": "b-dep", "game": "xiangqi", "ts": 0,
+                                     "baseline": "b-dep"}]})
+    ok4, _ = ws.rollback_last()
+    check("rollback.lands_on_baseline_not_old",
+          ok4 is True and paths.read_active().get("build") == "b-dep",
+          paths.read_active().get("build"))
+    # 手工把栈顶改成没打 baseline 标记的旧层 → 拒绝（第二道保险）
+    paths.write_active({"build": "b-ai1", "game": "xiangqi", "ts": 0, "baseline": "b-dep",
+                        "history": [{"build": "b-old-pre", "game": "xiangqi", "ts": 0}]})
+    ok5, m5 = ws.rollback_last()
+    check("rollback.unmarked_old_layer_refused",
+          ok5 is False and paths.read_active().get("build") == "b-ai1", m5)
+    # 边界：改造任务进行中 → 拒绝撤回（避免两个写入者互相踩 active.json）
+    import agent.runtime as rt
+    orig_state = rt.AGENT.state
+    paths.write_active({"build": "b-ai1", "game": "xiangqi", "ts": 0, "baseline": "b-dep",
+                        "history": [{"build": "b-dep", "game": "xiangqi", "ts": 0,
+                                     "baseline": "b-dep"}]})
+    rt.AGENT.state = "running"
+    try:
+        r_busy = client.post("/api/agent/undo").json()
+    finally:
+        rt.AGENT.state = orig_state
+    check("rollback.refused_while_running",
+          r_busy.get("success") is False and paths.read_active().get("build") == "b-ai1",
+          r_busy)
+    # 边界：/api/games/<id>/activate 切棋种不得丢 baseline/history
+    before_sw = paths.read_active()
+    client.post("/api/games/xiangqi/activate")
+    act_sw = paths.read_active()
+    check("rollback.activate_keeps_baseline",
+          act_sw.get("baseline") == before_sw.get("baseline")
+          and act_sw.get("history") == before_sw.get("history"), act_sw)
+    # 目标 build 目录已被清理 → 拒绝（避免指针指向不存在的目录）
+    paths.write_active({"build": "b-ai1", "game": "xiangqi", "ts": 0, "baseline": "b-dep",
+                        "history": [{"build": "b-gone", "game": "xiangqi", "ts": 0,
+                                     "baseline": "b-dep"}]})
+    ok6, m6 = ws.rollback_last()
+    check("rollback.missing_target_refused",
+          ok6 is False and "不存在" in m6 and paths.read_active().get("build") == "b-ai1", m6)
+
+
+def t_release_build_baseline(client=None):
+    """release_build.py 部署写入基线标记并清洗旧 history（与新字段兼容）。"""
+    import subprocess
+    rt2 = Path(tempfile.mkdtemp(prefix="v4api-rel-"))
+    (rt2 / "active.json").write_text(json.dumps({
+        "build": "old-pre-deploy", "game": "xiangqi", "ts": 0,
+        "history": [{"build": "old-pre-deploy", "game": "xiangqi", "ts": 0},
+                    {"build": "older-1", "game": "xiangqi", "ts": 0}],
+    }, ensure_ascii=False), encoding="utf-8")
+    p = subprocess.run([sys.executable, "tools/release_build.py", "--repo", str(ROOT),
+                        "--runtime-dir", str(rt2), "--room", "test"],
+                       cwd=str(ROOT), capture_output=True, text=True, timeout=180)
+    act = {}
+    try:
+        act = json.loads((rt2 / "active.json").read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    check("release.rc_ok", p.returncode == 0, (p.returncode, p.stderr[-200:]))
+    check("release.writes_baseline",
+          bool(act.get("build")) and act.get("baseline") == act.get("build"), act)
+    check("release.history_cleaned", act.get("history") == [], act.get("history"))
+    # 部署后立刻撤回必须被拒（当前就是基线）：把部署结果放进测试 RT 的 active.json 再测
+    from core import paths
+    from agent import workspace as ws
+    orig = paths.ACTIVE_POINTER.read_text(encoding="utf-8")
+    try:
+        paths.ACTIVE_POINTER.write_text(json.dumps(act, ensure_ascii=False), encoding="utf-8")
+        ok2, msg2 = ws.rollback_last()
+        check("release.undo_right_after_deploy_refused",
+              ok2 is False and "没有可撤回" in msg2, msg2)
+    finally:
+        paths.ACTIVE_POINTER.write_text(orig, encoding="utf-8")
+
+
 def main() -> int:
     client = TestClient(app_main.app)     # 不进 lifespan：不起后台线程
-    for fn in (t_move_game, t_place_game):
+    for fn in (t_move_game, t_place_game, t_agent_undo_baseline, t_release_build_baseline):
         try:
             fn(client)
         except Exception as e:

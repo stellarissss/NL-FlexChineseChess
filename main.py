@@ -1019,6 +1019,10 @@ async def agent_cancel():
 @app.post("/api/agent/undo")
 async def agent_undo():
     from agent.runtime import AGENT
+    # 边界：改造任务进行中时不能撤回（否则 active.json 会在任务发布前被改，
+    # 任务结束后的 promote 会把栈顶指向错误基线）
+    if AGENT.state == "running":
+        return {"success": False, "message": "改造任务进行中，请等本次任务结束后再撤回"}
     ok, msg = AGENT.rollback_last()
     if ok:
         SESSION.reload(full=False)
@@ -1029,6 +1033,8 @@ async def agent_undo():
 async def undo_config():
     """兼容旧按钮：回滚到上一个构建版本。"""
     from agent.runtime import AGENT
+    if AGENT.state == "running":
+        return {"success": False, "message": "改造任务进行中，请等本次任务结束后再撤回"}
     ok, msg = AGENT.rollback_last()
     if ok:
         SESSION.reload(full=False)
@@ -1058,7 +1064,15 @@ async def activate_game(game_id: str):
         return {"success": False, "message": "棋种不存在"}
     m = load_manifest(game_id, SESSION.build_dir)
     bid = "" if SESSION.build_dir == paths.APP_ROOT else SESSION.build_dir.name
-    paths.write_active({"build": bid, "game": game_id, "ts": time.time()})
+    # 切棋种只改 game 字段：必须保留部署基线标记与回滚栈（旧实现整份覆盖会丢
+    # baseline/history，导致之后 /api/agent/undo 直接失效或退错版本）
+    info = paths.read_active()
+    paths.write_active({
+        "build": bid, "game": game_id, "ts": time.time(),
+        "baseline": (info.get("baseline") if isinstance(info.get("baseline"), str)
+                     else bid),
+        "history": info.get("history") or [],
+    })
     SESSION.reload(full=True)
     return {"success": True, "message": f"已切换到 {m.get('name', game_id)}", "meta": SESSION.meta()}
 

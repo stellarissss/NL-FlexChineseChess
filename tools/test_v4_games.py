@@ -11,7 +11,11 @@
 """
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict
@@ -23,7 +27,7 @@ for p in (str(ROOT), str(ROOT / "tools")):
 
 from core.compiler import compile_game                  # noqa: E402
 from core.lang.engine import RulesEngine                # noqa: E402
-from v4_fixtures import FIXTURES                        # noqa: E402
+from v4_fixtures import FIXTURES, gomoku_game, othello_game  # noqa: E402
 
 PASS = FAIL = 0
 FAILS = []
@@ -109,6 +113,26 @@ def t_gomoku():
     check("gomoku.selfplay_survives_14", len(times) == 14 and len(
         [p for p in st["pieces"] if p.get("is_alive", True)]) == 14, len(times))
     check("gomoku.selfplay_under_1s", max(times) < 1000, f"max={max(times):.0f}ms")
+    # 18×18+ 大盘落子类自对弈也必须在 1s 内（QA-LIVE-002 C1b：19×19 实测 1069.8ms）
+    g19 = gomoku_game(19)
+    r19 = compile_game(g19, "gomoku19")
+    assert r19.ok, f"gomoku19 编译失败: {r19.errors}"
+    eng19 = RulesEngine({}, game=g19, game_id="gomoku19")
+    eng19.set_difficulty("hard")
+    st19 = eng19.new_state()
+    times19 = []
+    for _ in range(8):
+        if st19["game_status"]["state"] != "playing":
+            break
+        side = st19["current_turn"]
+        t0 = time.perf_counter()
+        a19 = eng19.ai_action(st19, side)
+        times19.append((time.perf_counter() - t0) * 1000)
+        if not a19:
+            break
+        eng19.apply_action(st19, a19)
+    check("gomoku19.selfplay_under_1s", bool(times19) and max(times19) < 1000,
+          f"max={max(times19):.0f}ms" if times19 else "no move")
 
 
 # ── 黑白棋 ─────────────────────────────────────────────────────────────
@@ -289,6 +313,233 @@ def t_doubeast():
           f"max={max(times):.0f}ms" if times else "")
 
 
+# ── 校验门禁：开局即终局 / 对局卡死诊断 / 空盘落子棋不误报 ──────────────
+def _mk_selftest_root(game: dict) -> Path:
+    """造一个最小可跑构建根：只放 core / games/xiangqi / tools/selftest.py。"""
+    root = Path(tempfile.mkdtemp(prefix="v4g-sf-"))
+    shutil.copytree(ROOT / "core", root / "core",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    (root / "tools").mkdir()
+    shutil.copy(ROOT / "tools/selftest.py", root / "tools/selftest.py")
+    gdir = root / "games" / "xiangqi"
+    gdir.mkdir(parents=True)
+    shutil.copy(ROOT / "games/xiangqi/engine.py", gdir / "engine.py")
+    size = (game.get("board") or {}).get("size") or [9, 10]
+    m = json.loads((ROOT / "games/xiangqi/manifest.json").read_text(encoding="utf-8"))
+    m.update({"name": (game.get("meta") or {}).get("name") or "夹具棋",
+              "width": int(size[0]), "height": int(size[1]),
+              "interaction": "place" if any(p.get("place") for p in
+                                            (game.get("pieces") or {}).values()) else "move"})
+    (gdir / "manifest.json").write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+    (gdir / "game.json").write_text(json.dumps(game, ensure_ascii=False, indent=2),
+                                    encoding="utf-8")
+    return root
+
+
+def _run_selftest(root: Path, plies: int = 8) -> dict:
+    p = subprocess.run(
+        [sys.executable, str(ROOT / "tools/selftest.py"), str(root), "xiangqi", str(plies)],
+        cwd=str(ROOT), capture_output=True, text=True, timeout=120)
+    out = (p.stdout or "").strip().splitlines()
+    if not out:
+        return {"ok": None, "errors": [f"selftest 无输出: {(p.stderr or '')[-200:]}"]}
+    try:
+        return json.loads(out[-1])
+    except Exception as e:
+        return {"ok": None, "errors": [f"selftest 输出非 JSON: {e}: {out[-1][:160]}"]}
+
+
+def _count_sides(expr_side: str = "side") -> dict:
+    """count(pieces where it.side == side) 的表达式（测试小游戏用）。"""
+    return {"count": [{"var": "pieces"},
+                      {"==": [{"var": "it.side"}, {"var": expr_side}]}]}
+
+
+def t_validation_gates():
+    # (1) 空盘落子棋不是「对局卡死」误报：五子棋 15×15 开局 225 个合法落点
+    d_ok = _run_selftest(_mk_selftest_root(gomoku_game()), 8)
+    check("selftest.gomoku_empty_place_ok",
+          d_ok.get("ok") is True and not d_ok.get("errors"), d_ok.get("errors"))
+    # (2) 开局即终局（goal.when 开局恒真，类似 C2 黑白棋「ofter.over 开局即 true」）→ 硬错误
+    bad = gomoku_game(5)
+    bad["goal"]["win"] = [{"id": "always_on", "priority": 1, "for": "$side", "when": True}]
+    d_bad = _run_selftest(_mk_selftest_root(bad), 4)
+    errs_bad = " ".join(d_bad.get("errors") or [])
+    check("selftest.opening_terminal_blocked",
+          d_bad.get("ok") is False and "开局即终局" in errs_bad, errs_bad[:200])
+    # (3) 对局卡死 + 可行动作诊断（N1 五子棋草稿：interaction 留在 move 且空 setup）
+    stuck = gomoku_game(5)
+    stuck["pieces"]["stone"].pop("place")
+    stuck["pieces"]["stone"]["moves"] = []
+    d_stuck = _run_selftest(_mk_selftest_root(stuck), 4)
+    errs_stuck = " ".join(d_stuck.get("errors") or [])
+    check("selftest.stuck_has_hint",
+          d_stuck.get("ok") is False and "对局卡死" in errs_stuck
+          and "interaction" in errs_stuck and "place" in errs_stuck, errs_stuck[:240])
+    # (4) turn.legal 恒假把动作全过滤 → 诊断指向 turn.legal
+    filt = gomoku_game(5)
+    filt["turn"]["legal"] = False
+    d_filt = _run_selftest(_mk_selftest_root(filt), 4)
+    errs_filt = " ".join(d_filt.get("errors") or [])
+    check("selftest.stuck_hint_turn_legal",
+          d_filt.get("ok") is False and "turn.legal" in errs_filt, errs_filt[:240])
+    # (5) 首手即终局（C2 类缺陷的另一形态）→ 软告警（只 warning 不 error）
+    tiny = {
+        "_schema": "v4", "meta": {"name": "tiny-two", "version": "4.0.0"},
+        "board": {"size": [3, 3]},
+        "defs": {},
+        "pieces": {"stone": {"labels": {"red": "●", "black": "○"}, "value": 1,
+                             "place": True}},
+        "setup": {"pieces": [{"id": "r1", "type": "stone", "side": "red",
+                              "position": [0, 0]}]},
+        "turn": {"order": ["red", "black"], "first": "red", "action_points": 1},
+        "goal": {"win": [{"id": "two_stones", "priority": 1, "for": "$side",
+                          "when": {">=": [_count_sides(), 2]}}],
+                 "lose": [], "draw": []},
+        "effects": [],
+        "ai": {"difficulty": "medium", "human_side": "red"},
+    }
+    d_early = _run_selftest(_mk_selftest_root(tiny), 4)
+    warns_early = " ".join(d_early.get("warnings") or [])
+    check("selftest.early_end_warning_only",
+          d_early.get("ok") is True and "分出胜负" in warns_early, warns_early[:200])
+    # (6) validate 层：开局即终局 → run_validation 返回 ok=False + 明确文案
+    import asyncio
+    from agent.workspace import Build
+    from agent.validate import run_validation
+    root6 = _mk_selftest_root(bad)
+    b6 = Build("v4g-validate", root6)
+    b6.base_hashes = {}
+    res6 = asyncio.run(run_validation(b6, "xiangqi", deep=False))
+    check("validate.opening_terminal_error",
+          res6.get("ok") is False
+          and any("开局即终局" in e for e in (res6.get("errors") or [])),
+          res6.get("errors"))
+
+
+# ── 快速通道 finish 不得绕过规则自检（ENG-P0-014）──────────────────────
+def t_fast_path_gate():
+    """fast 通道（仅字段值替换）也必须过「开局即终局」硬校验与首手终局告警。
+
+    漏洞（ENG-P0-012 遗留）：_finish 的 fast 分支直接 res={"ok":True} 跳过
+    _validate/selftest；只要改动能走快速通道，胜负条件缺陷就能绕过新硬校验。
+    """
+    import asyncio
+    import time as _t
+    import agent.runtime as rt
+    from agent.workspace import Build, _hash_tree
+    from agent.tools import ToolContext, is_fast_path
+
+    good = gomoku_game(9)
+
+    def _fast_ctx(root: Path, new_game: dict, summary: str):
+        b = Build("fast-test", root)
+        b.base_hashes = _hash_tree(root)
+        # 草稿只改 game.json 的字段值（模拟「仅字段值替换」的快速通道改动）
+        b.write("games/xiangqi/game.json",
+                json.dumps(new_game, ensure_ascii=False, indent=2))
+        ctx = ToolContext(b, "xiangqi")
+        ctx.summary = summary
+        ctx.fast_path_eligible = True
+        ctx.rules_modified = True
+        ctx.last_compile_ok = True
+        ctx.py_written = False
+        return b, ctx
+
+    # (1) fast 通道 + 开局即终局（goal.when 恒真）→ 必须被拦，不发布
+    root_bad = _mk_selftest_root(good)
+    bad = json.loads(json.dumps(good))
+    bad["goal"]["win"] = [{"id": "always_on", "priority": 1, "for": "$side", "when": True}]
+    b_bad, ctx_bad = _fast_ctx(root_bad, bad, "把胜利条件改成永远成立")
+    fast_ok = is_fast_path(ctx_bad)
+    ar = rt.AgentRuntime()
+    ar.build = b_bad
+    ar.game_id = "xiangqi"
+    ar.deadline = _t.time() + 100
+    published = []
+    orig_pub = rt.AgentRuntime._publish
+
+    async def fake_pub(self, session, summary):
+        published.append(summary)
+
+    rt.AgentRuntime._publish = fake_pub
+    try:
+        msg_bad = asyncio.run(ar._finish(ctx_bad, None))
+    finally:
+        rt.AgentRuntime._publish = orig_pub
+    check("fast_gate.is_fast_path_true", fast_ok is True, fast_ok)
+    check("fast_gate.opening_terminal_blocked",
+          msg_bad.startswith("FAILED") and "开局即终局" in msg_bad
+          and ctx_bad.finished is False and published == []
+          and ar.validation.get("ok") is False,
+          (msg_bad[:160], published, ar.validation.get("ok")))
+
+    # (2) fast 通道 + 正常字段值替换 → 仍成功发布，且耗时可接受（不杀快速通道）
+    root_ok = _mk_selftest_root(good)
+    g2 = json.loads(json.dumps(good))
+    g2["meta"]["description"] = "五子棋 v2（只改描述字段）"
+    b_ok, ctx_ok = _fast_ctx(root_ok, g2, "改了玩法描述")
+    ar2 = rt.AgentRuntime()
+    ar2.build = b_ok
+    ar2.game_id = "xiangqi"
+    ar2.deadline = _t.time() + 100
+    published2 = []
+
+    async def fake_pub2(self, session, summary):
+        published2.append(summary)
+
+    rt.AgentRuntime._publish = fake_pub2
+    t0 = _t.time()
+    try:
+        msg_ok = asyncio.run(ar2._finish(ctx_ok, None))
+    finally:
+        rt.AgentRuntime._publish = orig_pub
+    dt = _t.time() - t0
+    check("fast_gate.normal_fast_replace_publishes",
+          msg_ok.startswith("OK 已发布（快速通道") and published2 == ["改了玩法描述"]
+          and ar2.validation.get("fast_rule_check") is True,
+          (msg_ok[:120], published2))
+    check("fast_gate.normal_fast_replace_fast_enough", dt < 8.0, f"{dt:.2f}s")
+
+    # (3) fast 通道 + 首手即终局 → 发布但带「第 1 手就分出胜负」告警（只 warning）
+    tiny = {
+        "_schema": "v4", "meta": {"name": "tiny-two", "version": "4.0.0"},
+        "board": {"size": [3, 3]}, "defs": {},
+        "pieces": {"stone": {"labels": {"red": "●", "black": "○"}, "value": 1,
+                             "place": True}},
+        "setup": {"pieces": [{"id": "r1", "type": "stone", "side": "red",
+                              "position": [0, 0]}]},
+        "turn": {"order": ["red", "black"], "first": "red", "action_points": 1},
+        "goal": {"win": [{"id": "two_stones", "priority": 1, "for": "$side",
+                          "when": {">=": [_count_sides(), 2]}}],
+                 "lose": [], "draw": []},
+        "effects": [],
+        "ai": {"difficulty": "medium", "human_side": "red"},
+    }
+    tiny2 = json.loads(json.dumps(tiny))
+    tiny2["meta"]["version"] = "4.0.1"
+    root_t = _mk_selftest_root(tiny)
+    b_t, ctx_t = _fast_ctx(root_t, tiny2, "改了版本号")
+    ar3 = rt.AgentRuntime()
+    ar3.build = b_t
+    ar3.game_id = "xiangqi"
+    ar3.deadline = _t.time() + 100
+    published3 = []
+
+    async def fake_pub3(self, session, summary):
+        published3.append(summary)
+
+    rt.AgentRuntime._publish = fake_pub3
+    try:
+        msg_t = asyncio.run(ar3._finish(ctx_t, None))
+    finally:
+        rt.AgentRuntime._publish = orig_pub
+    check("fast_gate.early_end_warning_surfaces",
+          msg_t.startswith("OK 已发布（快速通道") and "分出胜负" in msg_t
+          and any("分出胜负" in w for w in (ar3.validation.get("warnings") or [])),
+          (msg_t[:200], ar3.validation.get("warnings")))
+
+
 # ── 引擎通用性：三种玩法同一套内核/引擎 ────────────────────────────────
 def t_engine_generic():
     src = (ROOT / "core/lang/engine.py").read_text(encoding="utf-8")
@@ -307,7 +558,8 @@ def t_engine_generic():
 
 
 def main() -> int:
-    for fn in (t_gomoku, t_othello, t_doubeast, t_engine_generic):
+    for fn in (t_gomoku, t_othello, t_doubeast, t_engine_generic,
+               t_validation_gates, t_fast_path_gate):
         try:
             fn()
         except Exception as e:

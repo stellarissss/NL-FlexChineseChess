@@ -22,7 +22,8 @@
   * 生成新 build 到 <runtime-dir>/builds/<newid>/：
       - CORE_ITEMS 来自仓库 HEAD；
       - games/static 来自仓库默认态或旧 active build（保留开关）。
-  * 原子写 <runtime-dir>/active.json 指向新 build，保留 history。
+  * 原子写 <runtime-dir>/active.json 指向新 build，写入 baseline 基线标记，
+    并清洗旧 history（部署前遗留的回滚层不可再被 /api/agent/undo 弹到）。
   * 若给出 --code-root，把基线代码原子同步到房间代码根，供进程冷启动加载。
   * 输出 md5 对账报告：基线代码必须逐文件 == 仓库 HEAD。
 
@@ -293,7 +294,8 @@ def do_release(args: argparse.Namespace) -> int:
             say("mkdir  %s" % build_dir)
             say("copy   %s -> %s  (%d 文件)" % (src, build_dir, len(base_md5)))
             say("copy   %s/{games,static} -> %s/" % (asset_src, build_dir))
-            say("write  %s/active.json (build=%s, history 保留)" % (runtime_dir, new_id))
+            say("write  %s/active.json (build=%s, baseline=%s, history 清洗为 0 层)"
+                % (runtime_dir, new_id, new_id))
             if args.code_root:
                 say("sync   %s -> %s (基线代码)" % (build_dir, args.code_root.resolve()))
             say("state/ claims/ secret/ 令牌：不动")
@@ -323,23 +325,26 @@ def do_release(args: argparse.Namespace) -> int:
 
         os.rename(stage, build_dir)
 
-        # 3) 原子写 active.json（保留 history 与旧指针）。
-        history = list(active.get("history") or [])
-        if prev_build:
-            history.append({"build": prev_build,
-                            "game": active.get("game") or args.game_id,
-                            "ts": active.get("ts") or time.time()})
-        history = history[-20:]
+        # 3) 原子写 active.json：写入本次部署基线标记，并清洗旧 history。
+        #
+        # 为什么清洗 history：/api/agent/undo（workspace.rollback_last）只允许
+        # 回到「本部署基线之后由 AI 修改产生的 build」。部署前遗留在 history 里的
+        # 旧构建一旦被弹到，房间会降级回几天前的版本（QA-LIVE-002 事故实案）。
+        # 因此部署 = 重置回滚栈：baseline=本次 build，history 清空（本部署内
+        # 没有可撤回的 AI 修改）；之后 Agent 每次发布都由 promote() 在基线之上叠层。
+        history: List[dict] = []
+        old_history_n = len(active.get("history") or [])
         write_active(runtime_dir, {
             "build": new_id,
             "game": args.game_id,
             "ts": time.time(),
             "history": history,
+            "baseline": new_id,
             "version": "2.0.0-beta",
             "released_by": "release_build.py",
         })
-        print("[指针] active.json -> build=%s game=%s history=%d" %
-              (new_id, args.game_id, len(history)))
+        print("[指针] active.json -> build=%s game=%s baseline=%s history=0（已清洗 %d 层旧历史）" %
+              (new_id, args.game_id, new_id, old_history_n))
 
         # 4) 同步基线代码到房间代码根（供进程冷启动加载进程级模块）。
         code_root_ok = True

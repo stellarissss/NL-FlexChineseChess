@@ -32,8 +32,12 @@ from .runtime import Journal
 MATE = 1_000_000.0
 _INF = float("inf")
 # 0.0：默认时间盒（秒）。soft 到了就不再加深，hard 是硬上限。
-DEFAULT_SOFT = 0.30
-DEFAULT_HARD = 0.80
+# 2026-12 QA-LIVE-002：hard=0.80 时服务端计算峰值 ≈0.85s，叠加网络 RTT（≈0.15s）
+# 与序列化开销后真实 HTTP 峰值 993.8ms（19/27 样本贴线 850–1000ms，随时破 1s）。
+# 收到 0.60 留出安全余量（计算 ≈0.62s + RTT ≈0.15s ≈ 0.8s < 1s）；难度档位
+# 的 depth 配置（game.json）不变，只收紧时间盒——影响见 bench_v4_ai 实测报告。
+DEFAULT_SOFT = 0.25
+DEFAULT_HARD = 0.60
 # 落子类分支超过这个数就走「威胁探测」，否则走常规 α-β
 PLACE_BRANCH_MAX = 40
 # 威胁探测里最多保留多少个候选落点
@@ -519,9 +523,15 @@ class _Ctx:
                 break
 
         # 2) 对手当前的一手赢点（必须堵；同时补进我的候选集，否则可能选不到堵的那一手）
+        #    逐个 probe 很贵（19×19 大分支下单个 probe 可达毫秒级）：必须逐步看表，
+        #    否则这一段就能把时间盒冲出 1s（QA-LIVE-002 C1b 19×19 实测 1069.8ms）。
         opp_now = eng.legal_actions(st, side=opp)
-        opp_threats = [a for a in self._win_candidates(opp_now, opp)
-                       if self._probe_wins(a, opp)]
+        opp_threats = []
+        for a in self._win_candidates(opp_now, opp):
+            if self._out_of_time():
+                break
+            if self._probe_wins(a, opp):
+                opp_threats.append(a)
 
         # 2b) 对手「再走一手就能形成双杀」的点（= 已经起了杀势）：这种点必须占住
         #     （对手已经有「一手赢」点时先按 2) 堵那个点，双杀探测没意义）
@@ -560,6 +570,8 @@ class _Ctx:
                 opp_next = eng.legal_actions(st, side=opp)
                 opp_w = 0
                 for b in self._win_candidates(opp_next, opp):
+                    if self._out_of_time():
+                        break
                     if self._probe_wins(b, opp):
                         opp_w += 1
                         if opp_w >= 2:
@@ -568,6 +580,8 @@ class _Ctx:
                 if opp_w == 0:
                     my_next = eng.legal_actions(st, side=me)
                     for b in self._win_candidates(my_next, me):
+                        if self._out_of_time():
+                            break
                         if self._probe_wins(b, me):
                             my_w += 1
                             if my_w >= 2:

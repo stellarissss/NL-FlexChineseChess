@@ -257,12 +257,33 @@ def create_build(base_dir: Path) -> Build:
     return b
 
 
+def baseline_build(info: Optional[Dict] = None) -> str:
+    """返回「本部署基线」的 build id（回滚的下界）。
+
+    语义：发布脚本（release_build.py）写 active.json 时把当次发布的 build
+    记为 baseline；Agent 在房内每次改玩法 promote 出的 build 都叠在基线之上。
+    /api/agent/undo（rollback_last）只允许在这条「基线之后」的栈上回退，
+    绝不能把房间退到部署前的旧构建。
+
+    向后兼容（旧 active.json 没有 baseline 字段）：按「当前 build 就是基线」
+    处理 —— 安全默认：此时撤回被拒（没有可撤回的修改），直到 AI 真发布过一次
+    新版本（promote 会把当时的 build 补记为 baseline）才允许逐级撤回。
+    """
+    if info is None:
+        info = paths.read_active()
+    if isinstance(info.get("baseline"), str):
+        return info["baseline"]
+    return info.get("build") or ""
+
+
 def promote(build: Build, game_id: str, prev_build: str = "") -> Tuple[bool, str]:
-    """把构建设为当前生效版本。"""
+    """把构建设为当前生效版本（AI 修改产物，压在部署基线之上）。"""
     info = paths.read_active()
-    history = info.get("history") or []
-    prev = {"build": info.get("build") or "", "game": info.get("game") or "xiangqi",
-            "ts": time.time()}
+    cur = info.get("build") or ""
+    baseline = baseline_build(info)
+    history = [h for h in (info.get("history") or []) if isinstance(h, dict)]
+    prev = {"build": cur, "game": info.get("game") or "xiangqi",
+            "ts": time.time(), "baseline": baseline}
     if not history or history[-1].get("build") != prev["build"] or history[-1].get("game") != prev["game"]:
         history.append(prev)
     history = history[-20:]
@@ -271,6 +292,7 @@ def promote(build: Build, game_id: str, prev_build: str = "") -> Tuple[bool, str
         "game": game_id,
         "ts": time.time(),
         "history": history,
+        "baseline": baseline,
         "version": "2.0.0-beta",
     })
     return True, build.id
@@ -284,24 +306,49 @@ def revert_to_pristine() -> None:
         "game": info.get("game") or "xiangqi",
         "ts": time.time(),
         "history": [],
+        "baseline": "",
         "version": "2.0.0-beta",
     })
 
 
 def rollback_last() -> Tuple[bool, str]:
+    """撤回最近一次 AI 修改（回退到上一版）；只能回到「本部署基线之后」的 build。
+
+    2026-12 线上事故（QA-LIVE-002）：旧实现无校验地 hist.pop()，且 active.json
+    的 history 里压着部署前几天的旧构建 —— 没有新发布时点一次撤回，房间直接
+    降级回旧版本。修法：
+      · 当前 build 就是基线（或没有 build）→ 拒绝：「没有可撤回的修改」；
+      · 弹出目标必须是基线或基线之后发布过的 build（基线之前的旧层一律不可达；
+        release_build.py 部署时会清洗旧 history，这里是第二道保险）；
+      · 目标 build 目录已不存在（被 gc）→ 拒绝，避免指针指向不存在的目录。
+    """
     info = paths.read_active()
-    hist = info.get("history") or []
+    cur = info.get("build") or ""
+    baseline = baseline_build(info)
+    if not cur or cur == baseline:
+        return False, "没有可撤回的修改（当前已是本部署的基线版本）"
+    hist = [h for h in (info.get("history") or []) if isinstance(h, dict)]
     if not hist:
-        return False, "没有可回滚的版本"
+        return False, "没有可撤回的修改"
     last = hist.pop()
+    target = last.get("build") or ""
+    # 第二道保险：目标必须是基线本身或「基线之后」的构建。
+    # 基线为空串表示出厂 APP_ROOT（允许）；否则目标 build 必须在磁盘上。
+    if target:
+        if not (paths.BUILDS_DIR / target).is_dir():
+            return False, f"无法撤回：目标版本 {target} 已不存在"
+        if baseline and target != baseline and last.get("baseline") != baseline:
+            # 旧 active.json 遗留的、基线之前的层（没打 baseline 标记）不可达
+            return False, "没有可撤回的修改（不会回退到本部署基线之前的旧版本）"
     paths.write_active({
-        "build": last.get("build") or "",
+        "build": target,
         "game": last.get("game") or "xiangqi",
         "ts": time.time(),
         "history": hist,
+        "baseline": baseline,
         "version": "2.0.0-beta",
     })
-    return True, f"已回滚到 {last.get('build') or '初始版本'}"
+    return True, f"已回滚到 {target or '初始版本'}"
 
 
 def gc(keep: int = 12):

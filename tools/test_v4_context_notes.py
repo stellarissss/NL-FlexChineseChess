@@ -260,9 +260,186 @@ def t_lifecycle_rollback():
     cn.clear_note(gid)
 
 
+def t_noop_finish():
+    """无改动 finish：不校验 / 不发布 / 不写笔记 / 不入回滚栈（QA-LIVE-002 探针轮）。
+
+    探针/问答型指令 finish 时不改任何文件：旧实现仍会 push 同内容 build + 写一条
+    「本轮改动：无」的笔记，污染回滚栈并稀释笔记信号。现在直接返回「无变化」。
+    """
+    import agent.runtime as rt
+    from agent.workspace import Build, _hash_tree
+    from agent.tools import ToolContext
+
+    tmp = Path(tempfile.mkdtemp(prefix="noop-fin-"))
+    (tmp / "games/xiangqi").mkdir(parents=True)
+    (tmp / "games/xiangqi/game.json").write_text("{}", encoding="utf-8")
+    b = Build("noop", tmp)
+    b.base_hashes = _hash_tree(tmp)
+
+    calls = {"validate": 0, "publish": 0, "note": 0}
+    orig_val = rt.run_validation
+    orig_pub = rt.AgentRuntime._publish
+    orig_sched = cn.schedule_write
+
+    async def fake_val(*a, **k):
+        calls["validate"] += 1
+        return {"ok": True, "errors": [], "warnings": [], "stats": {}, "ms": 0}
+
+    async def fake_pub(self, session, summary):
+        calls["publish"] += 1
+
+    def fake_sched(*a, **k):
+        calls["note"] += 1
+        return True
+
+    rt.run_validation = fake_val
+    rt.AgentRuntime._publish = fake_pub
+    cn.schedule_write = fake_sched
+    msg = msg2 = ""
+    noop_ok = changed_ok = False
+    try:
+        ctx = ToolContext(b, "xiangqi")
+        ctx.summary = "探针答复：当前玩法仍然是象棋"
+        ar = rt.AgentRuntime()
+        ar.build = b
+        ar.game_id = "xiangqi"
+        ar.deadline = time.time() + 100
+        msg = asyncio.run(ar._finish(ctx, None))
+        noop_ok = (msg.startswith("OK 无变化") and ctx.finished is True
+                   and calls == {"validate": 0, "publish": 0, "note": 0}
+                   and ar.summary == "探针答复：当前玩法仍然是象棋")
+
+        # 有实际文件改动时才走校验 → 发布 → 写笔记
+        b.write("games/xiangqi/game.json", '{"changed": true}')
+        ctx2 = ToolContext(b, "xiangqi")
+        ctx2.summary = "改了规则"
+        ar2 = rt.AgentRuntime()
+        ar2.build = b
+        ar2.game_id = "xiangqi"
+        ar2.deadline = time.time() + 100
+        msg2 = asyncio.run(ar2._finish(ctx2, None))
+        changed_ok = (msg2.startswith("OK 已发布") and calls["validate"] == 1
+                      and calls["publish"] == 1)
+    finally:
+        rt.run_validation = orig_val
+        rt.AgentRuntime._publish = orig_pub
+        cn.schedule_write = orig_sched
+    check("noop_finish.no_validate_publish_note", noop_ok, (msg, calls))
+    check("changed_finish.publishes", changed_ok, (msg2, calls))
+
+
+def t_budget_exhausted_no_publish():
+    """步数/时间耗尽：默认不发布（ENG-P0-015）。
+
+    旧实现会把「已完成部分」校验后自动发布，并以 job=done 结束 + 写笔记；
+    QA-LIVE-002 C1 的坏版本就是这么上的线。现在预算耗尽一律 job=error：
+    不发布 build、不写笔记、不改 active 指针、不入回滚栈。
+    """
+    import types
+    import agent.runtime as rt
+    from agent.workspace import Build, _hash_tree
+
+    tmp = Path(tempfile.mkdtemp(prefix="budget-fin-"))
+    (tmp / "games/xiangqi").mkdir(parents=True)
+    (tmp / "games/xiangqi/game.json").write_text('{"v": 1}', encoding="utf-8")
+    b = Build("budget-test", tmp)
+    b.base_hashes = _hash_tree(tmp)
+    # 本轮确实改了文件：旧实现会因此进入「校验并发布」分支
+    b.write("games/xiangqi/game.json", '{"v": 2}')
+
+    class FakeSession:
+        build_dir = tmp
+        game_id = "xiangqi"
+
+        @staticmethod
+        def meta():
+            return {"name": "无限制象棋", "width": 9, "height": 10,
+                    "interaction": "move", "games": [{"id": "xiangqi"}]}
+
+    active_path = paths.RUNTIME_DIR / "active.json"
+    active_path.write_text(json.dumps({"build": "base-keep", "game": "xiangqi",
+                                       "ts": 0, "baseline": "base-keep",
+                                       "history": []}), encoding="utf-8")
+    active_before = active_path.read_text(encoding="utf-8")
+    cn.clear_note("xiangqi")
+
+    orig_create = rt.create_build
+    orig_chat = rt.AgentRuntime._chat
+    orig_validate = rt.run_validation
+    orig_pub = rt.AgentRuntime._publish
+    orig_steps = rt.MAX_ORCH_STEPS
+    calls = {"validate": 0, "publish": 0}
+
+    async def fake_chat(self, messages, who, first=False):
+        return {"content": "", "tool_calls": []}          # 不调工具 → 步数耗尽
+
+    async def fake_validate(*a, **k):
+        calls["validate"] += 1
+        return {"ok": True, "errors": [], "warnings": [], "stats": {}, "ms": 0}
+
+    async def fake_pub(self, session, summary):
+        calls["publish"] += 1
+
+    rt.create_build = lambda base: b
+    rt.AgentRuntime._chat = fake_chat
+    rt.run_validation = fake_validate
+    rt.AgentRuntime._publish = fake_pub
+    rt.MAX_ORCH_STEPS = 1
+    ar = rt.AgentRuntime()
+    ar.started_at = time.time()
+    ar.deadline = time.time() + 100      # 模拟步数耗尽（非时间到）
+    try:
+        asyncio.run(ar._run("改成五子棋", FakeSession()))
+    finally:
+        rt.create_build = orig_create
+        rt.AgentRuntime._chat = orig_chat
+        rt.run_validation = orig_validate
+        rt.AgentRuntime._publish = orig_pub
+        rt.MAX_ORCH_STEPS = orig_steps
+
+    err = ar.error or ""
+    check("budget_exhausted.state_error", ar.state == "error", ar.state)
+    check("budget_exhausted.error_says_not_published",
+          "未能在预算内完成可交付的改动" in err and "未发布" in err
+          and "步数用尽" in err, err)
+    check("budget_exhausted.not_published_or_validated",
+          calls == {"validate": 0, "publish": 0}, calls)
+    check("budget_exhausted.active_unchanged",
+          active_path.read_text(encoding="utf-8") == active_before,
+          active_path.read_text(encoding="utf-8")[:120])
+    check("budget_exhausted.no_note", cn.load_note("xiangqi") == "", cn.load_note("xiangqi")[:60])
+    check("budget_exhausted.error_event_emitted",
+          any(e.get("kind") == "error" for e in ar.events), ar.events[-1:])
+
+    # 时间预算到点（over_time 分支）：同样不发布，文案区分「时间预算用尽」
+    rt.create_build = lambda base: b
+    rt.AgentRuntime._chat = fake_chat
+    rt.run_validation = fake_validate
+    rt.AgentRuntime._publish = fake_pub
+    ar2 = rt.AgentRuntime()
+    ar2.started_at = time.time() - 400
+    ar2.deadline = time.time() - 10          # 已越过 deadline - RESERVE_FOR_DELIVERY
+    try:
+        asyncio.run(ar2._run("改成五子棋", FakeSession()))
+    finally:
+        rt.create_build = orig_create
+        rt.AgentRuntime._chat = orig_chat
+        rt.run_validation = orig_validate
+        rt.AgentRuntime._publish = orig_pub
+    check("budget_exhausted.time_branch_error",
+          ar2.state == "error" and "时间预算用尽" in (ar2.error or "")
+          and "未发布" in (ar2.error or "") and calls == {"validate": 0, "publish": 0},
+          (ar2.error, calls))
+    check("budget_exhausted.time_branch_no_note_and_active_same",
+          cn.load_note("xiangqi") == ""
+          and active_path.read_text(encoding="utf-8") == active_before,
+          cn.load_note("xiangqi")[:40])
+
+
 def main() -> int:
     for fn in (t_storage, t_render_and_inject, t_writer_task, t_schedule,
-               t_lifecycle_restart, t_lifecycle_rollback):
+               t_lifecycle_restart, t_lifecycle_rollback, t_noop_finish,
+               t_budget_exhausted_no_publish):
         try:
             fn()
         except Exception as e:

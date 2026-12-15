@@ -197,6 +197,16 @@ def t_geometry():
                                                                  "mode": V("mode")}}},
         "ry": {"params": ["pos", "dir", "mx"], "body": {"ray": {
             "pos": V("pos"), "dir": V("dir"), "max": V("mx")}}},
+        # ray 新可选第 4 参 pass（穿透棋子）：默认 false 保持旧语义
+        "ryp": {"params": ["pos", "dir", "mx", "pt"], "body": {"ray": {
+            "pos": V("pos"), "dir": V("dir"), "max": V("mx"), "pass": V("pt")}}},
+        # 按名传参故意乱序（JSON 键序≠形参序）也必须按形参位置绑定
+        "ryo": {"params": ["pos", "dir"], "body": {"ray": {
+            "pass": True, "max": None, "dir": V("dir"), "pos": V("pos")}}},
+        # 「沿整条直线取连续同色子」——五子棋连珠/黑白棋夹子需要的通用几何
+        "run_h": {"params": ["pos", "dir", "side"], "body": {"len": {"take_while": [
+            {"ray": {"pos": V("pos"), "dir": V("dir"), "max": None, "pass": True}},
+            {"==": [{"index": [{"piece_at": {"pos": V("it")}}, "side"]}, V("side")]}]}}},
         "sym": {"params": ["to"], "body": {"sym_expand": {
             "to": V("to"), "block": [[0, 0]], "sym": "rotate4"}}},
     }
@@ -227,6 +237,34 @@ def t_geometry():
     check("neighbors.all", len(cd("nb", [1, 1], "all")) == 8)
     check("ray.stop_at_piece", cd("ry", [1, 1], [0, 1], None) == [[1, 2], [1, 3]])
     check("ray.max", cd("ry", [0, 0], [0, 1], 2) == [[0, 1], [0, 2]])
+    # pass 默认 false：显式写 pass=false 与旧语义逐格一致（撞首子即停）
+    check("ray.pass_default_false",
+          cd("ryp", [1, 1], [0, 1], None, False) == [[1, 2], [1, 3]],
+          cd("ryp", [1, 1], [0, 1], None, False))
+    # pass=true：穿透 [1,3] 的黑子，走完整条射线直到边界
+    check("ray.pass_through_line",
+          cd("ryp", [1, 1], [0, 1], None, True) == [[1, 2], [1, 3], [1, 4]],
+          cd("ryp", [1, 1], [0, 1], None, True))
+    check("ray.pass_through_max",
+          cd("ryp", [1, 1], [0, 1], 2, True) == [[1, 2], [1, 3]],
+          cd("ryp", [1, 1], [0, 1], 2, True))
+    check("ray.pass_through_horizontal",
+          cd("ryp", [0, 1], [1, 0], None, True) == [[1, 1], [2, 1], [3, 1], [4, 1]],
+          cd("ryp", [0, 1], [1, 0], None, True))
+    check("ray.pass_named_arg_order",
+          cd("ryo", [1, 1], [0, 1]) == [[1, 2], [1, 3], [1, 4]],
+          cd("ryo", [1, 1], [0, 1]))
+    # 连珠计数：从 (0,1) 横向穿整条线，遇到空(2,1)即停 → 只数到 (1,1) 红子 = 1
+    check("ray.line_run_len",
+          cd("run_h", [1, 1], [-1, 0], "red") == 0
+          and cd("run_h", [1, 1], [1, 0], "red") == 0,
+          (cd("run_h", [1, 1], [-1, 0], "red"), cd("run_h", [1, 1], [1, 0], "red")))
+    # 内核清单自动带出新参数与文档
+    from core.lang.ops import kernel_docs
+    _rd = kernel_docs().get("ray") or {}
+    check("ray.kernel_docs_pass",
+          _rd.get("args") == ["pos", "dir", "max", "pass"] and "穿透" in str(_rd.get("doc")),
+          _rd)
     check("sym_expand.rotate4",
           sorted(tuple(r["to"]) for r in cd("sym", [1, 0]))
           == [(-1, 0), (0, -1), (0, 1), (1, 0)])

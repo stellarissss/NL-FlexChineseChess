@@ -243,18 +243,26 @@ def _fast_op(name: str, args: Sequence[Callable]) -> Optional[Callable]:
     if name == "in_bounds" and n == 1:
         p0 = args[0]
         return lambda env: _view_of(env).in_bounds(p0(env))
-    if name == "ray" and n in (2, 3):
+    if name == "ray" and n in (2, 3, 4):
         p0, d0 = args[0], args[1]
         if n == 2:
             return lambda env: _view_of(env).ray(p0(env), d0(env), None)
         m0 = args[2]
+        if n == 3:
+            def _ray3(env):
+                v = _view_of(env)
+                res = v.ray(p0(env), d0(env), m0(env))
+                env.rt.charge(1)
+                return res
+            return _ray3
+        pt0 = args[3]
 
-        def _ray3(env):
+        def _ray4(env):
             v = _view_of(env)
-            res = v.ray(p0(env), d0(env), m0(env))
+            res = v.ray(p0(env), d0(env), m0(env), bool(pt0(env)))
             env.rt.charge(1)
             return res
-        return _ray3
+        return _ray4
     if name == "region" and n in (1, 2):
         nm0 = args[0]
         if n == 1:
@@ -883,9 +891,12 @@ def _bind_args(name: str, raw: Any, params: List[str], path: str, ctx: ExprCtx,
         return [], True
     # 1) 按名传参：对象且所有键都是形参名
     if isinstance(raw, dict) and raw and all(k in params for k in raw):
+        # 按形参声明顺序归一（不能用 dict 迭代顺序：JSON 里按名传参的键序
+        # 不保证与形参一致，算子实现是按位置取 a[0]/a[1]… 的）
         args = []
-        for k, v in raw.items():
-            args.append((v, k))
+        for k in params:
+            if k in raw:
+                args.append((raw[k], k))
         if len(args) < min_args:
             missing = [p for p in params[:min_args] if p not in raw]
             ctx.err("E_SCHEMA_REQUIRED", path,
