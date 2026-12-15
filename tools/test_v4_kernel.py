@@ -320,6 +320,22 @@ def t_var_scope():
           any(x.get("code") == "E_REF_UNRESOLVED" and "only_here" in str(x.get("constraint"))
               for x in errs_of(g)))
 
+    # 7) 短名（相似度低）不瞎猜候选：给通用文案（检查形参是否声明 / 先 let 绑定）
+    g = base_game({"t": {"params": [], "body": V("a")}})
+    ea = errs_of(g)
+    ha = [x for x in ea if x.get("code") == "E_REF_UNRESOLVED"]
+    sug = str(ha[0].get("suggestion")) if ha else ""
+    check("scope.short_name_generic_suggest",
+          bool(ha) and "let" in sug and "形参" in sug
+          and "'acc'" not in sug and "'actor'" not in sug, ha[:1])
+    check("scope.short_name_example_fallback",
+          bool(ha) and ha[0].get("example") == {"var": "side"}, ha[:1])
+    # 长名/近似名仍给候选（other→opponent 由别名表，othe 走字面相似）
+    g = base_game({"t": {"params": [], "body": V("oppnent")}})
+    eo = [x for x in errs_of(g) if x.get("code") == "E_REF_UNRESOLVED"]
+    check("scope.near_name_suggest", bool(eo) and "'opponent'" in str(eo[0].get("suggestion")),
+          eo[:1])
+
 
 # ── 几何 + 规则读（要真棋子/区域）───────────────────────────────────────
 def t_geometry():
@@ -518,6 +534,123 @@ def t_state_writes():
     check("write.add_ap", int(ts.get("allowed", 0)) >= 2, ts)
 
 
+# ── effects 的 action 绑定（ENG-P0-019：黑白棋「落子不翻子」根因）──────────
+def t_effect_action_bind():
+    """effects 的 when/do 里能读到本次动作记录 `action`。
+
+    QA 实测（C2 黑白棋）：Agent 写 when={"!=":[{"var":"action.to"}, null]} + do 翻子，
+    修复前 effects 环境只绑 side/actor/opponent/self/dest/from/captured，没有 action
+    → 编译能过（action 在根名白名单里）但运行恒 null → when 恒 false → 整条效果静默跳过。
+    """
+    def eff_eng(effects, pieces=None, setup=None, defs=None):
+        g = base_game(defs or {})
+        if pieces is not None:
+            g["pieces"] = pieces
+        g["setup"]["pieces"] = setup or []
+        g["effects"] = effects
+        r = compile_game(g, "ea")
+        assert r.ok, r.errors
+        return RulesEngine({}, game=g, game_id="ea")
+
+    def sides_of(st):
+        return {p["id"]: p.get("side") for p in st["pieces"]}
+
+    # 1) on_place：when 读 action.to（黑白棋原样写法）命中 → 执行 flip；不命中 → 不执行
+    eff = [{"on": "on_place", "when": {"==": [V("action.to"), [2, 2]]},
+            "do": [{"flip": {"piece_at": {"pos": [1, 0]}}}]}]
+    setup = [{"id": "r1", "type": "p", "side": "red", "position": [0, 0]},
+             {"id": "b1", "type": "p", "side": "black", "position": [1, 0]}]
+    en = eff_eng(eff, setup=setup)
+    st = en.new_state()
+    en.apply_action(st, {"type": "place", "to": [2, 2], "side": "red", "piece_type": "p"})
+    check("eff.action_to_place_hit_flip", sides_of(st)["b1"] == "red", sides_of(st))
+    en2 = eff_eng(eff, setup=setup)
+    st2 = en2.new_state()
+    en2.apply_action(st2, {"type": "place", "to": [3, 3], "side": "red", "piece_type": "p"})
+    check("eff.action_to_place_miss_no_flip", sides_of(st2)["b1"] == "black", sides_of(st2))
+
+    # 2) on_place：action.type / action.side / action.piece_id / action.piece.id
+    eff2 = [
+        {"on": "on_place", "when": {"==": [V("action.type"), "place"]},
+         "do": [{"set_var": {"name": "type_place", "op": "=", "value": True}}]},
+        {"on": "on_place", "when": {"and": [{"==": [V("action.side"), "red"]},
+                                            {"==": [V("action.piece_id"), "x1"]},
+                                            {"==": [V("action.piece.id"), "x1"]}]},
+         "do": [{"set_var": {"name": "who", "op": "=", "value": True}}]},
+    ]
+    en3 = eff_eng(eff2)
+    st3 = en3.new_state()
+    en3.apply_action(st3, {"type": "place", "to": [2, 2], "side": "red",
+                           "piece_type": "p", "id": "x1"})
+    v3 = st3.get("variables") or {}
+    check("eff.action_type_place", v3.get("type_place") is True, v3)
+    check("eff.action_side_piece_id", v3.get("who") is True, v3)
+
+    # 3) on_move / on_capture：action.type / from / to / piece_id / captured
+    mpiece = {"labels": {"red": "▲", "black": "△"}, "value": 2, "moves": [[[0, 1]]]}
+    cpiece = {"labels": {"red": "▲", "black": "△"}, "value": 2, "moves": [[[0, 2]]]}
+    eff3 = [
+        {"on": "on_move", "when": {"==": [V("action.type"), "move"]},
+         "do": [{"set_var": {"name": "moved", "op": "=", "value": True}}]},
+        {"on": "on_move", "when": {"and": [{"==": [V("action.from"), [0, 0]]},
+                                           {"==": [V("action.to"), [0, 1]]},
+                                           {"==": [V("action.piece_id"), "m1"]}]},
+         "do": [{"set_var": {"name": "from_to_hit", "op": "=", "value": True}}]},
+        {"on": "on_move", "when": {"==": [V("action.captured"), None]},
+         "do": [{"set_var": {"name": "no_cap", "op": "=", "value": True}}]},
+        {"on": "on_capture", "when": {"==": [V("action.captured"), "b1"]},
+         "do": [{"set_var": {"name": "cap_hit", "op": "=", "value": True}}]},
+    ]
+    msetup = [{"id": "m1", "type": "m", "side": "red", "position": [0, 0]},
+              {"id": "b1", "type": "p", "side": "black", "position": [0, 2]}]
+    en4 = eff_eng(eff3, pieces={"p": base_game({})["pieces"]["p"], "m": mpiece},
+                  setup=msetup)
+    st4 = en4.new_state()
+    en4.apply_action(st4, {"type": "move", "piece_id": "m1", "to": [0, 1], "side": "red"})
+    v4 = st4.get("variables") or {}
+    check("eff.action_type_move", v4.get("moved") is True, v4)
+    check("eff.action_from_to_piece_id", v4.get("from_to_hit") is True, v4)
+    check("eff.action_captured_null_on_plain_move", v4.get("no_cap") is True, v4)
+    check("eff.action_captured_null_no_capture_event", v4.get("cap_hit") is None, v4)
+    # 吃子走法：on_capture 的 when 读到 action.captured == 被吃子 id
+    en5 = eff_eng(eff3, pieces={"p": base_game({})["pieces"]["p"], "m": cpiece},
+                  setup=msetup)
+    st5 = en5.new_state()
+    en5.apply_action(st5, {"type": "move", "piece_id": "m1", "to": [0, 2], "side": "red"})
+    v5 = st5.get("variables") or {}
+    check("eff.action_captured_on_capture", v5.get("cap_hit") is True, v5)
+    check("eff.action_captured_not_null_when_capture", v5.get("no_cap") is None, v5)
+
+    # 4) 回合类事件（on_turn_start）没有动作 → action 不绑（读 var action 得 null）
+    eff4 = [{"on": "on_turn_start", "when": {"==": [V("action"), None]},
+             "do": [{"set_var": {"name": "turn_no_action", "op": "=", "value": True}}]}]
+    en6 = eff_eng(eff4)
+    st6 = en6.new_state()
+    check("eff.turn_event_action_null",
+          (st6.get("variables") or {}).get("turn_no_action") is True, st6.get("variables"))
+
+    # 5) 黑白棋最小复刻：夹住 → 翻面（on_place when action.to != null + for_each flip）
+    #    5×5：s1 red(1,1) s2 black(2,2)；红落 (3,3) 沿 (-1,-1) 夹住 s2 → 翻成 red
+    defs = {"flips_at": {"params": ["pos", "side"], "body": {
+        "filter": [
+            V("pieces"),
+            {"and": [{"!=": [V("it.side"), V("side")]},
+                     {"and": [{"==": [{"+": [V("it.position.0"), 1]}, V("pos.0")]},
+                              {"==": [{"+": [V("it.position.1"), 1]}, V("pos.1")]}]}]}]}}}
+    oeff = [{"on": "on_place", "when": {"!=": [V("action.to"), None]},
+             "do": [{"for_each": [{"flips_at": {"pos": V("action.to"),
+                                                "side": V("side")}},
+                                  {"flip": V("it")}]}]}]
+    osetup = [{"id": "s1", "type": "p", "side": "red", "position": [1, 1]},
+              {"id": "s2", "type": "p", "side": "black", "position": [2, 2]}]
+    en7 = eff_eng(oeff, defs=defs, setup=osetup)
+    st7 = en7.new_state()
+    en7.apply_action(st7, {"type": "place", "to": [3, 3], "side": "red", "piece_type": "p"})
+    check("eff.othello_mini_flip_by_action_to", sides_of(st7)["s2"] == "red", sides_of(st7))
+    check("eff.othello_mini_history_flipped",
+          (st7["move_history"][-1] or {}).get("flipped") == ["s2"], st7["move_history"][-1])
+
+
 # ── 编译期错误契约 + defs 行为 ──────────────────────────────────────────
 def t_compile_errors():
     # 1) 未知名字：path/constraint/suggestion/example 齐全
@@ -637,7 +770,8 @@ def t_compile_perf():
 
 def main() -> int:
     for fn in (t_atoms, t_scope, t_collections, t_var_scope, t_geometry, t_rule_read,
-               t_state_writes, t_compile_errors, t_budget, t_compile_perf):
+               t_state_writes, t_effect_action_bind, t_compile_errors, t_budget,
+               t_compile_perf):
         try:
             fn()
         except Exception as e:

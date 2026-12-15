@@ -602,6 +602,31 @@ class RulesEngine(GameEngine):
         self._advance(state, side, rt)
         return state
 
+    def _action_record(self, info: dict, side: str) -> dict:
+        """把一次已执行动作整理成「与 legal_actions 输出同形」的动作记录。
+
+        供 effects 的 when/do 通过 `action` 读本次动作（type/to/from/side/piece_id…）。
+        字段与 candidate_actions/_place_actions 的动作一致（type/to/side/piece_id/
+        piece_type/name），另补 from / piece / captured（取自执行信息，见 _do_move /
+        _do_place 的返回与 move_history 条目）。
+        """
+        piece = info.get("piece") if isinstance(info.get("piece"), dict) else None
+        captured = info.get("captured")
+        act = {
+            "type": info.get("type") or "move",
+            "side": side,
+            "piece": piece,
+            "piece_id": piece.get("id") if piece is not None else None,
+            "from": info.get("from"),
+            "to": info.get("to"),
+            # 与 move_history 条目一致：captured 存被吃子的 id（无吃子为 null）
+            "captured": captured.get("id") if isinstance(captured, dict) else captured,
+        }
+        if piece is not None:
+            act["piece_type"] = piece.get("type")
+            act["name"] = piece.get("name")
+        return act
+
     def _after_move_effects(self, state: Dict[str, Any], view: View, info: dict,
                             side: str, rt: Runtime) -> None:
         if not self.rules.effects:
@@ -614,7 +639,11 @@ class RulesEngine(GameEngine):
         before = {p.get("id"): p.get("side") for p in view.alive}
         bind = {"side": side, "actor": side, "opponent": self._other(side),
                 "self": info.get("piece"), "dest": info.get("to"),
-                "from": info.get("from"), "captured": info.get("captured")}
+                "from": info.get("from"), "captured": info.get("captured"),
+                # 本次动作记录：on_place / on_move / on_capture 同一形状，when/do 可读
+                # action.to / action.type / action.from / action.captured / action.side …；
+                # 回合类事件（on_turn_start 等）没有动作，不绑 action。
+                "action": self._action_record(info, side)}
         for ev in events:
             self.run_effects(ev, rt, state, bind)
         flipped = []

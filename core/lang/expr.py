@@ -159,7 +159,11 @@ def _suggest(name: str, candidates) -> str:
 
 
 def _var_candidates(head: str, names) -> List[str]:
-    """var 未知名时的候选建议：别名表 → 字面相似 → 同首字母（other→opponent 这类）。"""
+    """var 未知名时的候选建议：别名表 → 字面相似 → 同首字母（other→opponent 这类）。
+
+    同首字母兜底只在名字够长（≥4）时启用：像 {"var":"a"} 这种短名去猜 acc/actor
+    只会误导（更常见的是忘写 def/lambda 形参或漏了 let 绑定），短名交给通用文案。
+    """
     out: List[str] = []
     alias = _VAR_ALIASES.get(str(head).lower())
     if alias:
@@ -167,7 +171,7 @@ def _var_candidates(head: str, names) -> List[str]:
     for n in difflib.get_close_matches(str(head), list(names), n=3, cutoff=0.6):
         if n not in out:
             out.append(n)
-    if not out:
+    if not out and len(str(head)) >= 4:
         for n in sorted(names):
             if n[:1] == str(head)[:1] and n not in out:
                 out.append(n)
@@ -189,8 +193,9 @@ def _check_var_ref(ctx: "ExprCtx", ref: Any, path: str) -> None:
         sug = ("改成 " + " / ".join(repr(c) for c in cand) +
                "；若这是你自己造的名字，先用 let 绑定或用 def / lambda 形参声明它。")
     else:
-        sug = ("改成根作用域已知名（side/actor/opponent/pieces/self/dest/from/captured/"
-               "action/it/idx/…）之一；自己造的名字先用 let 绑定或写成 def / lambda 形参。")
+        sug = ("名字是有限清单，不能自己造：改成根作用域已知名（side/actor/opponent/pieces/self/"
+               "dest/from/captured/action/it/idx/…）之一；若本意是形参或局部名，"
+               "请检查 def / lambda 形参是否声明、或先用 let 绑定它。")
     ctx.err("E_REF_UNRESOLVED", path,
             f"var 引用了当前作用域里不存在的名字 {head!r}：求值恒为 null，"
             f"条件会静默变成恒假/恒真（goal / 走法 / 落点都会整体失效）",

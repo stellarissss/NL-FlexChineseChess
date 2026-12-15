@@ -232,6 +232,71 @@ def place_target_warnings(eng) -> list:
     return out
 
 
+def _place_collinear_line(cells) -> str:
+    """落点格全在一条直线上时返回线型说明，否则返回空串。"""
+    if not cells:
+        return ""
+    if len({c[0] for c in cells}) == 1:
+        return "x 相同（竖线）"
+    if len({c[1] for c in cells}) == 1:
+        return "y 相同（横线）"
+    if len({c[0] - c[1] for c in cells}) == 1:
+        return "x-y 相同（主对角线）"
+    if len({c[0] + c[1] for c in cells}) == 1:
+        return "x+y 相同（副对角线）"
+    return ""
+
+
+def opening_place_collinear_warnings(eng, state) -> list:
+    """软警告：落子类（interaction=place）开局合法落点全部共线。
+
+    种子（QA-LIVE-004 C1/C1b/C2/C2b）：Agent 手写嵌套 map 造坐标网格时内层 it/idx
+    遮蔽外层（{"list":[it, idx]} 退化成 [t,t]）→ 落点从 W*H 坍成 min(W,H) 个对角线点
+    （225→15、4→1），但 selftest 只看「有合法动作」照样全绿。
+
+    只对 place 交互的落点集合告警：走子类（车/炮沿直线走）或落子类里某枚棋子的
+    moves 全是直线，那是正常棋规，不在此列。只警告不拦发布。
+    """
+    out = []
+    if getattr(eng, "interaction", None) != "place":
+        return out
+    try:
+        w = int(getattr(eng, "width", 0) or 0)
+        h = int(getattr(eng, "height", 0) or 0)
+    except (TypeError, ValueError):
+        return out
+    if w <= 1 or h <= 1:
+        return out
+    for side in _actable(eng, state):
+        try:
+            acts = eng.legal_actions(state, side=side) or []
+        except Exception:
+            continue
+        cells = []
+        for a in acts:
+            if not isinstance(a, dict) or a.get("type") != "place":
+                continue
+            to = a.get("to")
+            if isinstance(to, (list, tuple)) and len(to) >= 2:
+                try:
+                    cells.append((int(to[0]), int(to[1])))
+                except (TypeError, ValueError):
+                    pass
+        uniq = sorted(set(cells))
+        if len(uniq) < 3:
+            continue
+        line = _place_collinear_line(uniq)
+        if not line:
+            continue
+        sample = " ".join(f"({x},{y})" for x, y in uniq[:3])
+        out.append(
+            f"开局合法落点全部共线（{len(uniq)} 点，{side} 方，{line}；如 {sample}…）："
+            "常见于手写嵌套 map 坐标网格时内层 it/idx 遮蔽外层（坐标退化成 [t,t]）"
+            "或落点表达式写错；请检查 place_targets / moves 的坐标构造"
+            "（全盘格用 {\"region\": \"board\"}）。")
+    return out
+
+
 def _where(state, action) -> str:
     pid = action.get("piece_id")
     to = list(action.get("to") or [])
@@ -534,6 +599,13 @@ def main() -> int:
     if not errors:
         try:
             warnings.extend(place_target_warnings(eng))
+        except Exception:
+            pass
+
+    # ── 落点共线软警告：place 类开局合法落点全在一条线上（嵌套 map 遮蔽 it/idx 的典型症状）──
+    if not errors:
+        try:
+            warnings.extend(opening_place_collinear_warnings(eng, state))
         except Exception:
             pass
 

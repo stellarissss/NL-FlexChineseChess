@@ -600,6 +600,65 @@ def t_place_target_warning():
           (resc.get("ok"), str(resc.get("warnings"))[:200]))
 
 
+# ── 落点共线软告警（ENG-P0-020：嵌套 map 遮蔽 it/idx 的兜底）──────────────
+def _fixed_targets_game(cells, size: int = 5) -> dict:
+    """place 类 5×5 五子棋，落点只给 cells（模拟嵌套 map 遮蔽后的退化落点）。"""
+    g = gomoku_game(size)
+    g["defs"]["fixed_targets"] = {"params": [], "doc": "固定落点（夹具）", "body": cells}
+    g["pieces"]["stone"]["place_targets"] = {"fixed_targets": {}}
+    return g
+
+
+def t_place_collinear_warning():
+    def _has_warn(d: dict, needle: str) -> bool:
+        return any(needle in w for w in (d.get("warnings") or []))
+
+    # ① 只用主对角 3 格 → 软告警出现，且 ok=True（只警告不拦）
+    diag = _fixed_targets_game([[0, 0], [1, 1], [2, 2]])
+    dd = _run_selftest(_mk_selftest_root(diag), 4)
+    check("place_collinear.diag3_warning",
+          dd.get("ok") is True and _has_warn(dd, "开局合法落点全部共线")
+          and _has_warn(dd, "主对角线") and _has_warn(dd, "3 点")
+          and _has_warn(dd, "region") and not dd.get("errors"),
+          (dd.get("ok"), dd.get("warnings"), dd.get("errors")))
+
+    # ①b 整列 4 点（x 全相同）→ 同样告警（文案点明竖线）
+    col = _fixed_targets_game([[0, 0], [0, 1], [0, 2], [0, 3]])
+    dc = _run_selftest(_mk_selftest_root(col), 4)
+    check("place_collinear.column_warning",
+          dc.get("ok") is True and _has_warn(dc, "开局合法落点全部共线")
+          and _has_warn(dc, "竖线") and _has_warn(dc, "4 点"),
+          (dc.get("ok"), dc.get("warnings")))
+
+    # ①c 只剩 2 点（必然共线）→ 不告警（<3 点，避免噪音）
+    two = _fixed_targets_game([[0, 0], [1, 1]])
+    d2 = _run_selftest(_mk_selftest_root(two), 4)
+    check("place_collinear.two_points_no_warn",
+          not _has_warn(d2, "开局合法落点全部共线"), d2.get("warnings"))
+
+    # ② 正常 place 全盘（夹具五子棋 15×15）→ 无此告警
+    full = _run_selftest(_mk_selftest_root(gomoku_game()), 4)
+    check("place_collinear.full_board_no_warn",
+          full.get("ok") is True and not _has_warn(full, "开局合法落点全部共线"),
+          full.get("warnings"))
+
+    # ③ 象棋 v4（interaction=move，车/炮沿直线走）→ 零告警（不误报走子类）
+    xq = json.loads((ROOT / "games/xiangqi/game.json").read_text(encoding="utf-8"))
+    dx = _run_selftest(_mk_selftest_root(xq), 6)
+    check("place_collinear.xiangqi_zero_warnings",
+          dx.get("ok") is True and not (dx.get("warnings") or [])
+          and not (dx.get("errors") or []),
+          (dx.get("ok"), dx.get("warnings"), dx.get("errors")))
+
+    # ④ 落子类里「某枚棋子的 moves 是一行」不在此列：place 棋子带 moves 但落点全盘
+    #    （= _place_games() 的 c：place+moves 无 place_targets → 走「全盘空格」分支）
+    _a, _b, cgame = _place_games()
+    dcg = _run_selftest(_mk_selftest_root(cgame), 4)
+    check("place_collinear.place_piece_moves_not_flagged",
+          dcg.get("ok") is True and not _has_warn(dcg, "开局合法落点全部共线"),
+          dcg.get("warnings"))
+
+
 # ── 引擎通用性：三种玩法同一套内核/引擎 ────────────────────────────────
 def t_engine_generic():
     src = (ROOT / "core/lang/engine.py").read_text(encoding="utf-8")
@@ -619,7 +678,8 @@ def t_engine_generic():
 
 def main() -> int:
     for fn in (t_gomoku, t_othello, t_doubeast, t_engine_generic,
-               t_validation_gates, t_fast_path_gate, t_place_target_warning):
+               t_validation_gates, t_fast_path_gate, t_place_target_warning,
+               t_place_collinear_warning):
         try:
             fn()
         except Exception as e:
