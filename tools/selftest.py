@@ -10,6 +10,8 @@
     · legal_actions 返回的动作，在同一时刻 apply_action 拒绝 —— 查询与执行
       对「合法」有分歧，玩家点到提示点必然报「非法移动」。这是唯一的硬契约。
     · 随机对局中连续非法动作、结构/坐标错误、轮到无人能走且 ai_action 不代走。
+    · 落子类棋子（place: true）又写了非空 moves：同一枚棋子同时产出 place 与
+      move 两种动作（提示点翻倍、move 不触发 on_place 效果）—— 见 place_moves_errors。
   警告（放行）
     · 同一局面两次查询结果不同（活随机）：允许，但要求前端重同步 + apply 只按
       静态规则校验；建议 manifest 声明 capabilities.randomness="live"。
@@ -262,6 +264,51 @@ def goal_lang_errors(eng, state) -> list:
     return out
 
 
+def place_moves_errors(eng) -> list:
+    """硬错误：同一枚（类）棋子既声明 place 又写了非空 moves（ENG-P0-024）。
+
+    2026-12 线上事故（QA-LIVE-006 C2/C2b 黑白棋）：pieces.stone 写了 "place": true，
+    又把黑白棋的**落点表** rev.legal_targets 塞进 "moves":[{"rev.legal_targets": …}]
+    （顶层 place_targets 也是同一个 def）→ 每方 legal_actions 12 个动作
+    （4 个 place + 8 个 move）、HTTP valid_moves=12、前端提示点 12 个、AI 的动作池
+    也含这 8 条 move。move 动作走「移动」通道、绕过 on_place：棋子被「挪」到可翻子
+    格却不翻子（黑白棋规则被绕过）。而静态门禁一路全绿：place_target_warnings 只在
+    「place 且没写 place_targets」时才提 moves，C2 写了顶层 place_targets 就完全静默。
+
+    判定口径（宁松不误伤）：
+      · 只报「place 为真 且 moves 为非空列表（有动作定义）」的棋子；
+      · moves 缺省或写成 []（空数组）= 该棋子不会产出 move 动作 → 不报（五子棋类）；
+      · 纯走子类（place 缺省/false；象棋/斗兽棋）→ 不报。
+    与 place_target_warnings 去重：place+moves 的棋子不再走「还写了 moves」那条软警告
+    （硬错误已经把字段、后果、修法说全了）。
+    """
+    out = []
+    rules = getattr(eng, "rules", None)
+    if rules is None:
+        return out
+    pieces = getattr(rules, "pieces", None) or {}
+    for ptype, pdef in pieces.items():
+        if not getattr(pdef, "place", False):
+            continue
+        moves = getattr(pdef, "moves", None)
+        n = len(moves) if isinstance(moves, (list, tuple)) else 0
+        if n <= 0:
+            continue
+        out.append(
+            f"落子类棋子 {ptype!r} 同时声明了 place 与 moves：pieces.{ptype}.place=true "
+            f"且 pieces.{ptype}.moves 非空（{n} 条走法定义）。同一枚棋子会同时产出 "
+            "type=place 与 type=move 两种动作 → 每个合法点多出一条 move 动作，合法动作数"
+            "与前端提示点翻倍；这些 move 动作走「移动」通道、不触发 on_place 类效果"
+            "（不翻子 / 不计落点效果），AI 的动作池同样混进它们 → 玩家、提示点、AI 与前端"
+            "都会分叉（实测：某落子类棋种 4 个合法点、2 枚棋子 → 12 个动作而不是 4 个）。"
+            f"修法：落子类棋子的 moves 请清空为 [] 或直接删掉该字段，合法落点只写在 "
+            f"place_targets（棋子级 pieces.{ptype}.place_targets，或顶层 place_targets，"
+            "形如 {\"<你的合法落点 def>\": {}}）；如确需同一棋子既能落子又能走子，"
+            "请拆成两个 piece type 分别定义（一个 place:true 且 moves 为空，一个 "
+            "place:false 带 moves），或用 turn.legal / effects 显式区分两种动作。")
+    return out
+
+
 def stuck_hints(eng, state, sides) -> str:
     """「对局卡死」的可行动作诊断建议（只读、纯静态，不改变判定）。
 
@@ -334,7 +381,11 @@ def place_target_warnings(eng) -> list:
     且同一枚棋子同时产出 move 与 place 两种动作。
 
     只警告不拦发布：像五子棋那样「放哪都行」的玩法本来就合法（只是显式写
-    place_targets 更清楚）。有 moves 的写法给更强提示（几乎一定是写错了）。
+    place_targets 更清楚）。
+
+    去重（ENG-P0-024）：place 且 moves 非空的棋子已由 place_moves_errors 硬拦
+    （并把字段/后果/修法说全），这里不再重复那条软提示，也不对它们报「全盘都是
+    落点」的告警——硬错误已经把该棋子挡在发布之外了。
     """
     out = []
     rules = getattr(eng, "rules", None)
@@ -347,18 +398,13 @@ def place_target_warnings(eng) -> list:
             continue
         if getattr(pdef, "place_targets", None) is not None or top is not None:
             continue
-        if getattr(pdef, "moves", None):
-            out.append(
-                f"落子类棋子 {ptype!r} 声明了 place 却没写 place_targets，还写了 moves："
-                "place 的合法落点只认 place_targets（棋子级或顶层），moves 只影响「移动」类走法"
-                " → 当前所有空格都会成为落点（而且同一枚棋子会同时产出 move/place 两种动作）。"
-                "补 place_targets（如 {\"<你的合法落点 def>\": {}}，五子棋是 move.place_empty）"
-                "并把落子棋子的 moves 清掉。")
-        else:
-            out.append(
-                f"落子类棋子 {ptype!r} 声明了 place 但没写 place_targets："
-                "当前所有空格都是合法落点（若这就是「放哪都行」的玩法可忽略本告警；"
-                "想约束落点请写 place_targets，棋子级或顶层 place_targets 均可）。")
+        moves = getattr(pdef, "moves", None)
+        if (len(moves) if isinstance(moves, (list, tuple)) else 0) > 0:
+            continue      # 已由 place_moves_errors 硬拦（去重）
+        out.append(
+            f"落子类棋子 {ptype!r} 声明了 place 但没写 place_targets："
+            "当前所有空格都是合法落点（若这就是「放哪都行」的玩法可忽略本告警；"
+            "想约束落点请写 place_targets，棋子级或顶层 place_targets 均可）。")
     return out
 
 
@@ -722,9 +768,10 @@ def main() -> int:
                     break
 
     # ── 开局硬校验（ENG-P0-022）：没有任何合法动作 / 开局即终局 / goal 里的语义错误 ──
-    # 三条都跑（不互相短路）：C2 黑白棋草稿里「开局无动作」和「开局即终局」同时成立，
+    # 四条都跑（不互相短路）：C2 黑白棋草稿里「开局无动作」和「开局即终局」同时成立，
     # 两条都报出来，Agent 才看得见根因（落点表达式 ray pass=false）而不只盯着 goal 改。
     if not errors:
+        errors.extend(place_moves_errors(eng))
         errors.extend(opening_no_action_errors(eng, state))
         errors.extend(opening_terminal_errors(eng, state))
         errors.extend(goal_lang_errors(eng, state))

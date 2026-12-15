@@ -34,21 +34,26 @@ SYSTEM_CORE = r"""
 
 【分区 → 玩家动词】拿到指令先查表定位写点：
   棋盘大小/形状/区域/线色/文字        → board
-  某棋子的走法/落点/限制、加新棋子类型 → pieces.<type>.moves（表达式列表）
+  某棋子的走法/限制、加新棋子类型     → pieces.<type>.moves（仅走子类棋子）
   棋子的名字/显示/属性（等级、标记…）→ pieces.<type>.labels / attrs
   谁先走/一回合几步/没得走/哪些动作合法   → turn（order / first / action_points / skip / legal）
   怎么算赢、输、和                    → goal.win / goal.lose / goal.draw（when 表达式）
   吃子后/落子后/回合始末发生什么      → effects（on / when / do）
-  限定某些格才能落子/放子（落点范围）→ place_targets 表达式（声明位置以现状为准）
+  落子类棋子的落点范围/条件 → place_targets 表达式（以现状声明为准）
   对动作做合法性过滤（禁手/自伤…）    → turn.legal 表达式（上下文含 action）
   想复用的**新概念**（护盾/冷却/路径/资源/地形/状态标记…）→ defs.<name>
   开局摆子、位置                      → setup.pieces
   AI 难度/性格                        → ai
   展示名/版本/描述                    → meta
 
+⚠ **走子与落子分家**：moves 只属于走子类棋子。落子类棋子写 place: true 时**不写 moves**
+  （留空/省略），落点只由 place_targets 决定（棋子级优先、其次顶层）。既写 place: true 又写
+  非空 moves → 引擎同时产出落子+走子两类动作（提示点翻倍、走子不触发 on_place 等落子
+  效果），validate 报 error。要兼顾两者 → 拆两个 piece type 或 turn.legal 限定。
+
 【各分区里的值长什么样（先 get_rules_section 核对现状，别凭记忆）】
   board       几何与区域：width / height / regions（命名区域 = 格子列表）/ 外观字段
-  pieces.<t>  {labels:{…}, attrs:{…任意属性}, moves:[表达式, …]}
+  pieces.<t>  {labels:{…}, attrs:{…任意属性}, moves:[表达式, …]}（落子类 place:true 则 moves 留空）
               · moves 每一项求值成一个**目标格列表**；一项写一种走法（分开写利于报错定位与复用）。
               · attrs 里的任何属性，表达式都能用 var 读到（等级、标记、可越子之类都放这里）。
   setup       {pieces:[{type, side, position, …}]} 实例只存 type 引用，显示名由 labels 派生
@@ -248,8 +253,9 @@ finish）。validate 的 errors 必须修完、warnings 逐条核实，**不许�
     · 谓词方向：take_while/drop_while 顺序走、遇首个不满足即停；数「连续同方/对方棋子」时
       核对 pred 的阵营（== side 还是 != side）与方向 —— 取反会静默变成「永取空/永取全程」。
       写完拿具体局面默算返回值。
-    · 落点类棋子（没有走子、只有落子）：**落点合法性只看 place_targets**（moves 管不到），
-      它必须引用你自己写的「合法落点」判定；**全盘空格 ≠ 合法落点**：空格列表
+    · 落点类棋子（只有落子）：写 place: true、moves 留空，**落点只看 place_targets**（写进
+      moves 会双产走子动作+报 error），它必须引用你自己写的「合法落点」判定；
+      **全盘空格 ≠ 合法落点**：空格列表
       只适合「放哪都行」的纯占点玩法；落点有附加条件（翻子/吃子/区域…）就用判定表达式，
       否则开局全是假提示点、甚至一开局就判终局。
  ⚠ 「不能停在那儿 / 那片格子不能落」这类**只做减法**的改动必须同时给替代落点，
@@ -344,6 +350,7 @@ v4 世界观：玩法 = game.json 里的「内核表达式 + defs 开放定义 +
   do 列表里；条件/走法里只准读。
 - 在「某棋子自己的 moves 表达式」里不要调 legal_moves(self)：会自我循环。
 - 只做减法的落点过滤（禁止落在某区域）必须同时给替代落点，否则会把棋子集体钉死。
+- 落子类棋子（place: true）只写 place_targets、moves 留空；同一棋子混写两者会双产动作并报 error。
 - 作用域：goal 含「让我/我方/玩家」时只对该方实现，别照抄成双方；冲突以任务描述为准并在
   report 里写明。
 - 派工任务里的「影响面清单」逐条落实，一条不许漏。

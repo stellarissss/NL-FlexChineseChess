@@ -112,6 +112,7 @@ class GameSession:
             self.manifest = load_manifest(self.game_id, self.build_dir)
             self.configs, self.config_files = self._read_configs(self.game_id, self.build_dir)
             self.engine = load_engine(self.game_id, self.build_dir, self.configs)
+            self._sync_manifest_interaction()
             self._apply_derived_configs()
             if full or not self.state:
                 self.state = self._read_state()
@@ -123,6 +124,55 @@ class GameSession:
 
     def _game_dir(self, game_id: str, build_dir: Path) -> Path:
         return Path(build_dir) / "games" / game_id
+
+    def _sync_manifest_interaction(self):
+        """manifest.interaction 以引擎自述为准（ENG-P0-024）。
+
+        build 里的 `games/<id>/manifest.json` 是仓库静态文件的副本，Agent 换棋种 /
+        改 pieces.place 时只改 game.json，它不会自动更新：QA-LIVE-006 实测 6/6 build
+        的 manifest.interaction 仍是 "move"，而引擎与 `/api/game/meta` 早就是 "place"。
+        任何直接读 manifest.json 的检查 / 展示都会误报成走子玩法。
+
+        修法（只动 interaction 这一个只读元数据字段，不碰 id/name/config_files 等）：
+          ① 内存 self.manifest 覆盖 → meta() / capabilities 等读到的都是引擎真值；
+          ② 磁盘 manifest.json 回填一次 → 只读工具看到的也是真值（写失败只打印，
+             不影响加载与对局）。引擎没有 interaction（非 v4 引擎）时保持 manifest 原值。
+          例外：出厂代码根（还没发布过 build）的 manifest.json 是仓库跟踪的源文件，
+          只做 ① 不回写磁盘，避免运行期把 git 工作区弄脏。
+        """
+        try:
+            inter = str(getattr(self.engine, "interaction", "") or "")
+        except Exception:
+            inter = ""
+        if not inter:
+            return
+        cur = (self.manifest or {}).get("interaction")
+        if cur == inter:
+            return
+        m = dict(self.manifest or {})
+        m["interaction"] = inter
+        self.manifest = m
+        p = self._game_dir(self.game_id, self.build_dir) / "manifest.json"
+        try:
+            # 出厂代码根（还没发布过任何 build 时）的 manifest.json 是仓库跟踪的源文件，
+            # 运行期回写会把工作区弄脏；那里只做内存覆盖（meta / 接口照样是引擎真值）。
+            if Path(self.build_dir).resolve() == Path(paths.CODE_ROOT).resolve():
+                return
+        except Exception:
+            pass
+        try:
+            if not p.exists():
+                return
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or raw.get("interaction") == inter:
+                return
+            raw["interaction"] = inter
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, p)
+            print(f"[config] manifest.interaction 已按引擎回填：{cur!r} → {inter!r}")
+        except Exception as e:
+            print(f"[config] manifest.interaction 回填失败（不影响运行）: {e}")
 
     def _read_configs(self, game_id: str, build_dir: Path):
         cfg_dir = self._game_dir(game_id, build_dir) / "configs"
@@ -625,6 +675,11 @@ class GameSession:
             m.update(self.engine.meta() if self.engine else {})
         except Exception:
             pass
+        # interaction 只认引擎自述：manifest 里的值来自仓库静态文件，Agent 换棋种后
+        # 会过期（ENG-P0-024：6/6 build 仍写 "move"）。引擎没这个属性时保留 manifest 值。
+        _inter = str(getattr(self.engine, "interaction", "") or "")
+        if _inter:
+            m["interaction"] = _inter
         m.setdefault("id", self.game_id)
         m.setdefault("name", "无限制棋局")
         m["build"] = str(self.build_dir.name)
@@ -635,7 +690,7 @@ class GameSession:
 
         # 玩家执哪一方：以引擎真实开局方为准（落子类玩家先手；走子类默认红方）
         rules = self.configs.get("rules") or {}
-        interaction = getattr(self.engine, "interaction", "move")
+        interaction = m.get("interaction") or "move"
         first_side = "red"
         try:
             first_side = (self.engine.new_state() or {}).get("current_turn") or "red"

@@ -203,6 +203,64 @@ def t_place_game(client: TestClient):
           st4.get("current_turn"))
 
 
+def t_manifest_interaction_sync(client: TestClient):
+    """manifest.interaction 以引擎自述为准（ENG-P0-024）。
+
+    QA-LIVE-006：6/6 build 的 games/xiangqi/manifest.json 里 interaction 仍是 "move"，
+    而引擎 / `/api/game/meta` 已是 "place" —— manifest 是仓库静态副本，Agent 换棋种
+    只改 game.json，它不会自动更新。修法：Session.reload 里让引擎的 interaction
+    覆盖 manifest 的旧值（内存覆盖 + 回填磁盘），meta() 只认引擎值。
+    """
+    # ① 落子类 + manifest 残留 "move" → meta/接口按引擎给 "place"，并把磁盘 manifest 修好
+    bdir = install_build("b-stale-manifest", othello_game())
+    mf = bdir / "games" / "xiangqi" / "manifest.json"
+    m = json.loads(mf.read_text(encoding="utf-8"))
+    m["interaction"] = "move"
+    mf.write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+    app_main.SESSION.reload(full=True)
+    app_main.SESSION.reset()
+
+    meta = client.get("/api/game/meta").json()
+    check("manifest.stale_top_interaction_is_engine",
+          meta.get("interaction") == "place", meta.get("interaction"))
+    check("manifest.stale_meta_interaction_is_engine",
+          (meta.get("meta") or {}).get("interaction") == "place",
+          (meta.get("meta") or {}).get("interaction"))
+    check("manifest.memory_synced",
+          (app_main.SESSION.manifest or {}).get("interaction") == "place",
+          app_main.SESSION.manifest)
+    healed = json.loads(mf.read_text(encoding="utf-8")).get("interaction")
+    check("manifest.disk_healed_to_engine", healed == "place", healed)
+    # 只改 interaction：manifest 其余字段（id/name/schema/config_files…）不能被动过
+    kept = json.loads(mf.read_text(encoding="utf-8"))
+    check("manifest.other_fields_untouched",
+          kept.get("id") == "xiangqi" and kept.get("schema") == "v4"
+          and kept.get("rules_file") == "game.json", kept)
+
+    # ② 反向：manifest 写 "place" 但游戏是走子类 → 仍以引擎为准（"move"）
+    bdir2 = install_build("b-stale-reverse")
+    mf2 = bdir2 / "games" / "xiangqi" / "manifest.json"
+    m2 = json.loads(mf2.read_text(encoding="utf-8"))
+    m2["interaction"] = "place"
+    mf2.write_text(json.dumps(m2, ensure_ascii=False, indent=2), encoding="utf-8")
+    app_main.SESSION.reload(full=True)
+    app_main.SESSION.reset()
+    meta2 = client.get("/api/game/meta").json()
+    check("manifest.reverse_interaction_is_engine",
+          meta2.get("interaction") == "move"
+          and (meta2.get("meta") or {}).get("interaction") == "move",
+          (meta2.get("interaction"), (meta2.get("meta") or {}).get("interaction")))
+    check("manifest.reverse_disk_healed",
+          json.loads(mf2.read_text(encoding="utf-8")).get("interaction") == "move",
+          json.loads(mf2.read_text(encoding="utf-8")).get("interaction"))
+
+    # ③ 已经是真值时不重复写盘（manifest.json 的 mtime 不变）
+    mt_before = mf2.stat().st_mtime_ns
+    app_main.SESSION.reload(full=True)
+    check("manifest.no_rewrite_when_already_synced",
+          mf2.stat().st_mtime_ns == mt_before, (mt_before, mf2.stat().st_mtime_ns))
+
+
 def t_agent_undo_baseline(client: TestClient):
     """回滚栈基线语义（QA-LIVE-002 事故：undo 无校验 pop → 退回旧 build）。
 
@@ -347,7 +405,8 @@ def t_release_build_baseline(client=None):
 
 def main() -> int:
     client = TestClient(app_main.app)     # 不进 lifespan：不起后台线程
-    for fn in (t_move_game, t_place_game, t_agent_undo_baseline, t_release_build_baseline):
+    for fn in (t_move_game, t_place_game, t_manifest_interaction_sync,
+               t_agent_undo_baseline, t_release_build_baseline):
         try:
             fn(client)
         except Exception as e:

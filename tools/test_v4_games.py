@@ -580,24 +580,38 @@ def t_place_target_warning():
           and _has_warn(db, "所有空格都是合法落点")
           and not db.get("errors"), (db.get("ok"), db.get("warnings")))
 
+    # c) place + 非空 moves：ENG-P0-024 起是硬错误（旧版只给一条软警告）
     dc = _run_selftest(_mk_selftest_root(c), 4)
-    check("place_warn.place_with_moves_strong_warning",
-          dc.get("ok") is True and _has_warn(dc, "还写了 moves")
-          and _has_warn(dc, "所有空格都会成为落点")
-          and not dc.get("errors"), (dc.get("ok"), dc.get("warnings")))
+    errs_c = " ".join(dc.get("errors") or [])
+    check("place_warn.place_with_moves_now_hard_error",
+          dc.get("ok") is False and "同时声明了 place 与 moves" in errs_c,
+          (dc.get("ok"), errs_c[:200]))
+    # 去重：同一条不再以软警告重复出现（硬错误已经把字段/后果/修法说全）
+    check("place_warn.place_with_moves_no_dup_warning",
+          not _has_warn(dc, "还写了 moves") and not _has_warn(dc, "place_targets"),
+          dc.get("warnings"))
 
     # 软警告不拦发布：validate 层看到 ok=True（只把 warning 带给上层）
     import asyncio
     from agent.workspace import Build
     from agent.validate import run_validation
+    rootb = _mk_selftest_root(b)
+    bb = Build("v4g-place-warn", rootb)
+    bb.base_hashes = {}
+    resb = asyncio.run(run_validation(bb, "xiangqi", deep=False))
+    check("place_warn.does_not_block_validate",
+          resb.get("ok") is True
+          and any("place_targets" in str(w) for w in (resb.get("warnings") or [])),
+          (resb.get("ok"), str(resb.get("warnings"))[:200]))
+    # 硬错误必须拦发布：validate 层 ok=False 且带上新文案
     rootc = _mk_selftest_root(c)
-    bc = Build("v4g-place-warn", rootc)
+    bc = Build("v4g-place-moves", rootc)
     bc.base_hashes = {}
     resc = asyncio.run(run_validation(bc, "xiangqi", deep=False))
-    check("place_warn.does_not_block_validate",
-          resc.get("ok") is True
-          and any("place_targets" in str(w) for w in (resc.get("warnings") or [])),
-          (resc.get("ok"), str(resc.get("warnings"))[:200]))
+    check("place_warn.place_moves_blocks_validate",
+          resc.get("ok") is False
+          and any("同时声明了 place 与 moves" in e for e in (resc.get("errors") or [])),
+          (resc.get("ok"), str(resc.get("errors"))[:200]))
 
 
 # ── 落点共线软告警（ENG-P0-020：嵌套 map 遮蔽 it/idx 的兜底）──────────────
@@ -650,13 +664,15 @@ def t_place_collinear_warning():
           and not (dx.get("errors") or []),
           (dx.get("ok"), dx.get("warnings"), dx.get("errors")))
 
-    # ④ 落子类里「某枚棋子的 moves 是一行」不在此列：place 棋子带 moves 但落点全盘
-    #    （= _place_games() 的 c：place+moves 无 place_targets → 走「全盘空格」分支）
-    _a, _b, cgame = _place_games()
+    # ④ 落子类棋子显式写 moves: []（空数组 = 不能移动）→ 不是新硬错误（ENG-P0-024），
+    #    落点全盘时也不误报共线
+    cgame = gomoku_game(5)
+    cgame["pieces"]["stone"]["moves"] = []
     dcg = _run_selftest(_mk_selftest_root(cgame), 4)
-    check("place_collinear.place_piece_moves_not_flagged",
-          dcg.get("ok") is True and not _has_warn(dcg, "开局合法落点全部共线"),
-          dcg.get("warnings"))
+    check("place_collinear.empty_moves_not_flagged",
+          dcg.get("ok") is True and not _has_warn(dcg, "开局合法落点全部共线")
+          and not (dcg.get("errors") or []),
+          (dcg.get("ok"), dcg.get("warnings"), dcg.get("errors")))
 
 
 # ── 引擎通用性：三种玩法同一套内核/引擎 ────────────────────────────────
@@ -733,10 +749,106 @@ def t_semantic_errors_explicit():
           and "goal.win" in errs_late, errs_late[:300])
 
 
+# ── place + moves 硬拦截（ENG-P0-024 · QA-LIVE-006 C2/C2b 黑白棋）──────────
+def _oth_mixed(where: str = "top") -> dict:
+    """黑白棋夹具 + pieces.disc.moves（复现 C2 的混合写法）。
+
+    C2 交付：pieces.stone.place=true 且 moves=[rev.legal_targets]（把落点表当走法表），
+    顶层 place_targets 也是同一个 def → 合法动作 12（4 place + 8 move）。
+    """
+    g = othello_game()
+    targets = g["pieces"]["disc"].pop("place_targets")
+    if where == "top":
+        g["place_targets"] = targets          # C2 原样：顶层 place_targets（旧 warning 静默）
+    else:
+        g["pieces"]["disc"]["place_targets"] = targets
+    g["pieces"]["disc"]["moves"] = [{"legal_place": {"side": {"var": "side"}}}]
+    return g
+
+
+def t_place_moves_gate():
+    # (0) 先确认夹具真的复现了 C2 的混合动作（4 place + 8 move = 12）
+    mg = _oth_mixed("top")
+    rc = compile_game(mg, "othmix")
+    assert rc.ok, rc.errors
+    eng = RulesEngine({}, game=mg, game_id="othmix")
+    acts = eng.legal_actions(eng.new_state(), side="red")
+    by_type = {}
+    for a in acts:
+        by_type[a.get("type")] = by_type.get(a.get("type"), 0) + 1
+    check("place_moves.fixture_reproduces_c2",
+          by_type.get("place") == 4 and by_type.get("move") == 8 and len(acts) == 12,
+          by_type)
+
+    # (1) C2 原样（顶层 place_targets 存在 → 旧 place_target_warnings 完全静默）→ 硬错误
+    d = _run_selftest(_mk_selftest_root(mg), 4)
+    errs = " ".join(d.get("errors") or [])
+    check("place_moves.c2_shape_blocked",
+          d.get("ok") is False and len(d.get("errors") or []) == 1
+          and "同时声明了 place 与 moves" in errs, (d.get("ok"), errs[:200]))
+    check("place_moves.error_names_field",
+          "pieces.disc.place=true" in errs and "pieces.disc.moves 非空" in errs,
+          errs[:200])
+    check("place_moves.error_states_consequence",
+          "type=place" in errs and "type=move" in errs and "合法点" in errs
+          and "提示点翻倍" in errs and "on_place" in errs and "不翻子" in errs,
+          errs[:300])
+    check("place_moves.error_gives_fix",
+          "拆成两个" in errs and "piece type" in errs and "place_targets" in errs
+          and "turn.legal" in errs, errs[:300])
+    # 文案必须棋种无关：校验收到的 Agent 是通用的，消息里不得出现具体棋种名
+    check("place_moves.error_is_game_agnostic",
+          all(w not in errs for w in ("黑白棋", "五子棋", "象棋", "斗兽棋",
+                                      "翻转棋", "连珠", "黑白")), errs[:300])
+    # 去重：硬错误报出时不再重复同一条软警告
+    check("place_moves.no_dup_warning", not (d.get("warnings") or []),
+          d.get("warnings"))
+
+    # (2) 棋子级 place_targets + moves（同一缺陷的另一形态）→ 同样硬拦
+    mp = _oth_mixed("piece")
+    d2 = _run_selftest(_mk_selftest_root(mp), 4)
+    errs2 = " ".join(d2.get("errors") or [])
+    check("place_moves.piece_targets_shape_blocked",
+          d2.get("ok") is False and "同时声明了 place 与 moves" in errs2, errs2[:200])
+
+    # (3) moves 是空列表 [] → 视为无 moves，不报错（也不告警：disc 有 place_targets）
+    ot = othello_game()
+    ot["pieces"]["disc"]["moves"] = []
+    d3 = _run_selftest(_mk_selftest_root(ot), 4)
+    check("place_moves.empty_moves_ok",
+          d3.get("ok") is True and not (d3.get("errors") or [])
+          and not (d3.get("warnings") or []), (d3.get("ok"), d3.get("errors"),
+                                               d3.get("warnings")))
+
+    # (4) 不误伤：place 且无 moves 键（五子棋类）：无 error（沿用既有 place_targets 软提示）
+    dg = _run_selftest(_mk_selftest_root(gomoku_game()), 4)
+    check("place_moves.gomoku_not_flagged",
+          dg.get("ok") is True and not (dg.get("errors") or [])
+          and not any("place 与 moves" in w for w in (dg.get("warnings") or [])),
+          (dg.get("ok"), dg.get("errors"), dg.get("warnings")))
+
+    # (5) 不误伤：纯走子类（斗兽棋 place 缺省）→ 0 error / 0 warning
+    from v4_fixtures import doubeast_game
+    dd = _run_selftest(_mk_selftest_root(doubeast_game()), 4)
+    check("place_moves.doubeast_zero_error_warning",
+          dd.get("ok") is True and not (dd.get("errors") or [])
+          and not (dd.get("warnings") or []),
+          (dd.get("ok"), dd.get("errors"), dd.get("warnings")))
+
+    # (6) 不误伤：仓库现网象棋 game.json → 0 error / 0 warning
+    xq = json.loads((ROOT / "games/xiangqi/game.json").read_text(encoding="utf-8"))
+    dx = _run_selftest(_mk_selftest_root(xq), 6)
+    check("place_moves.xiangqi_zero_error_warning",
+          dx.get("ok") is True and not (dx.get("errors") or [])
+          and not (dx.get("warnings") or []),
+          (dx.get("ok"), dx.get("errors"), dx.get("warnings")))
+
+
 def main() -> int:
     for fn in (t_gomoku, t_othello, t_doubeast, t_engine_generic,
                t_validation_gates, t_fast_path_gate, t_place_target_warning,
-               t_place_collinear_warning, t_semantic_errors_explicit):
+               t_place_collinear_warning, t_semantic_errors_explicit,
+               t_place_moves_gate):
         try:
             fn()
         except Exception as e:

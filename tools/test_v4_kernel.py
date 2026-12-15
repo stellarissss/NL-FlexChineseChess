@@ -735,6 +735,68 @@ def t_effect_action_bind():
           (st7["move_history"][-1] or {}).get("flipped") == ["s2"], st7["move_history"][-1])
 
 
+# ── place + moves 混写：同一棋子产出两种动作（ENG-P0-024 · QA-LIVE-006 C2）──
+def t_mixed_place_moves():
+    """落子类棋子又写非空 moves → 同一枚棋子同时产出 place 与 move 两种动作。
+
+    QA-LIVE-006 C2/C2b 黑白棋实测：4 个合法点本该只有 4 个动作，而 `stone` 同时写了
+    place:true 与 moves:[rev.legal_targets]（落点表）→ legal_actions 12 个
+    （4 个 place + 8 个 move），move 动作把棋子「挪」过去、不触发 on_place（不翻子）。
+    内核**不拦**这种写法（语法合法、apply 也认），所以必须由门禁拦：
+    tools/selftest.py 的 place_moves_errors（硬错误）。
+    """
+
+    def eng_of_game(pieces, setup, effects=None, defs=None):
+        g = base_game(defs or {}, pieces=pieces)
+        g["setup"]["pieces"] = setup
+        g["effects"] = effects or []
+        r = compile_game(g, "mix")
+        assert r.ok, r.errors
+        return RulesEngine({}, game=g, game_id="mix")
+
+    setup = [{"id": "r1", "type": "p", "side": "red", "position": [0, 0]}]
+    eff = [{"on": "on_place", "do": [{"set_var": {"name": "placed", "op": "=", "value": True}}]}]
+
+    # 1) 只说 place（moves 缺省 / 空数组）→ 动作只有 place，interaction=place
+    for label, moves_part in (("absent", {}), ("empty", {"moves": []})):
+        pdef = {"labels": {"red": "★"}, "value": 1, "place": True}
+        pdef.update(moves_part)
+        pure = eng_of_game({"p": pdef}, setup, effects=eff)
+        st = pure.new_state()
+        acts = pure.legal_actions(st, side="red")
+        types = sorted({a.get("type") for a in acts})
+        check(f"mix.pure_place_only[{label}]",
+              pure.interaction == "place" and types == ["place"] and len(acts) == 24,
+              (pure.interaction, types, len(acts)))
+        pure.apply_action(st, dict(acts[0], side="red"))
+        check(f"mix.place_triggers_on_place[{label}]",
+              (st.get("variables") or {}).get("placed") is True, st.get("variables"))
+
+    # 2) place + 非空 moves（C2 形态）→ place 与 move 同时出现在 legal_actions
+    mixed = eng_of_game(
+        {"p": {"labels": {"red": "★"}, "value": 1, "place": True,
+               "moves": [[[1, 2], [1, 3]]]}}, setup, effects=eff)
+    st2 = mixed.new_state()
+    acts2 = mixed.legal_actions(st2, side="red")
+    by_type = {}
+    for a in acts2:
+        by_type[a.get("type")] = by_type.get(a.get("type"), 0) + 1
+    check("mix.mixed_emits_both_types",
+          mixed.interaction == "place" and set(by_type) == {"place", "move"}
+          and by_type["move"] == 2 and by_type["place"] == 24, by_type)
+    # move 动作走「移动」通道 → 不触发 on_place（不翻子 / 不计落点效果）
+    mv = next(a for a in acts2 if a.get("type") == "move")
+    mixed.apply_action(st2, dict(mv, side="red"))
+    check("mix.move_does_not_trigger_on_place",
+          (st2.get("variables") or {}).get("placed") is None, st2.get("variables"))
+
+    # 3) interaction 来自 pieces.place（引擎自述的真相源；manifest 只是静态副本）
+    move_only = eng_of_game(
+        {"p": {"labels": {"red": "★"}, "value": 1, "moves": [[[1, 2]]]}}, setup)
+    check("mix.move_only_interaction_is_move", move_only.interaction == "move",
+          move_only.interaction)
+
+
 # ── 编译期错误契约 + defs 行为 ──────────────────────────────────────────
 def t_compile_errors():
     # 1) 未知名字：path/constraint/suggestion/example 齐全
@@ -854,7 +916,7 @@ def t_compile_perf():
 
 def main() -> int:
     for fn in (t_atoms, t_numeric_strict, t_scope, t_collections, t_var_scope, t_geometry, t_rule_read,
-               t_state_writes, t_effect_action_bind, t_compile_errors, t_budget,
+               t_state_writes, t_effect_action_bind, t_mixed_place_moves, t_compile_errors, t_budget,
                t_compile_perf):
         try:
             fn()
