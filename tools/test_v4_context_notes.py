@@ -437,9 +437,9 @@ def t_budget_exhausted_no_publish():
 
 
 def t_budget_and_tool_log():
-    """步数预算 220 + 时间护盾不变；任务记录留住工具序列/最后一次工具错误（ENG-P0-017）。"""
+    """步数预算 300 + 时间护盾不变；任务记录留住工具序列/最后一次工具错误（ENG-P0-017/022）。"""
     import agent.runtime as rt
-    check("budget.max_orch_steps_220", rt.MAX_ORCH_STEPS == 220, rt.MAX_ORCH_STEPS)
+    check("budget.max_orch_steps_300", rt.MAX_ORCH_STEPS == 300, rt.MAX_ORCH_STEPS)
     check("budget.time_guard_unchanged",
           rt.HARD_BUDGET == 360.0 and rt.RESERVE_FOR_DELIVERY > 0,
           (rt.HARD_BUDGET, rt.RESERVE_FOR_DELIVERY))
@@ -464,6 +464,37 @@ def t_budget_and_tool_log():
           and d["tools"][1].get("ok") is False
           and "E_REF_UNRESOLVED" in str(d.get("last_tool_error") or ""),
           {k: str(d.get(k))[:120] for k in ("tools", "last_tool_error")})
+
+    # 滚动留痕（ENG-P0-022）：连续 7 个 job 各 persist 一次 → recent_jobs 只留最近 5 个
+    # （最新在前），每项都带 tools/last_tool_error/state/summary/ts；早期的被淘汰。
+    ar.job_id = "1700000000000"
+    ar.persist()  # 先让当前 job 进入 recent_jobs，后面 7 个把它挤出去
+    for i in range(1, 8):
+        ar.job_id = f"17000000000{i}"
+        ar.state = "running" if i < 7 else "done"
+        ar.summary = f"job-{i} 摘要"
+        ar.tool_log = []
+        ar._note_tool("read_file", {"path": f"f{i}.json"}, "ok")
+        ar._note_tool("validate", {}, f"ERROR: E{i}")
+        ar.last_tool_error = f"validate: ERROR: E{i}"
+        ar.persist()
+    d2 = rt.AgentRuntime.restore("170000000007") or {}
+    rj = d2.get("recent_jobs") or []
+    want_ids = [f"17000000000{i}" for i in (7, 6, 5, 4, 3)]
+    check("toollog.recent_jobs_roll",
+          isinstance(rj, list) and len(rj) == rt.RECENT_JOBS_KEEP == 5
+          and [x.get("job_id") for x in rj] == want_ids
+          and all({"tools", "last_tool_error", "state", "summary", "ts"} <= set(x)
+                  for x in rj)
+          and len(rj[0].get("tools") or []) == 2
+          and "E7" in str(rj[0].get("last_tool_error"))
+          and rj[0].get("summary") == "job-7 摘要",
+          [(x.get("job_id"), len(x.get("tools") or [])) for x in rj])
+    check("toollog.recent_jobs_top_compat",
+          d2.get("job_id") == "170000000007"
+          and len(d2.get("tools") or []) == 2
+          and "E7" in str(d2.get("last_tool_error") or ""),
+          (d2.get("job_id"), len(d2.get("tools") or [])))
 
 
 def main() -> int:

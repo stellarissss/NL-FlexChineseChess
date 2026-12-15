@@ -35,7 +35,7 @@ FIRST_TURN_EFFORT = get_first_turn_effort()
 
 HARD_BUDGET = 360.0          # 玩家指令的硬上限（秒）
 RESERVE_FOR_DELIVERY = 22.0  # 留给校验与发布
-MAX_ORCH_STEPS = 220         # 步数护栏：历史实测时间预算才是真瓶颈（56 步 ~110s 就耗尽），
+MAX_ORCH_STEPS = 300         # 步数护栏：历史实测时间预算才是真瓶颈（56 步 ~110s 就耗尽），
                              # 放宽步数、仍由 HARD_BUDGET 兜底，避免「还有时间却没步数」。
                              # 2026-12 QA-LIVE-002 复盘：80 步被撞顶 4 次（C1/C3/N1/N4），
                              # 80 步只花 60–77s（HARD_BUDGET=360s 还有大量余量），
@@ -43,6 +43,9 @@ MAX_ORCH_STEPS = 220         # 步数护栏：历史实测时间预算才是真�
                              # 2026-12 QA-LIVE-003 复跑：150 步又被走满（C2 黑白棋 150 步
                              # 99s，时间还剩 ~240s，超时保护 RESERVE_FOR_DELIVERY 没触发）
                              # → 上调到 220 步；时间保护不变（HARD_BUDGET=360 / 留 22s 交付）。
+                             # 2026-12 QA-LIVE-005 C2：未发布草稿把 220 步走满只花 189s
+                             # （HARD_BUDGET=360s 还剩 ~170s）→ 上调到 300 步；时间保护
+                             # （HARD_BUDGET=360 / RESERVE_FOR_DELIVERY=22）保持不变。
 MAX_WORKER_STEPS = 12
 MAX_WORKERS = 4
 
@@ -52,6 +55,10 @@ READ_ONLY_TOOLS = {"list_files", "read_file", "grep", "get_state",
                    "get_rules_section", "list_primitives"}
 
 RESULT_FILE = paths.RUNTIME_DIR / "last_job.json"
+# last_job.json 里滚动保留最近 N 个 job 的留痕（tools / last_tool_error / state /
+# summary / ts）：以前只留最后一个 job，失败 job（如 QA-LIVE-005 C2 耗尽 220 步）
+# 随后被下一条指令覆盖，事后查不到「它到底调了什么工具、最后错在哪」。
+RECENT_JOBS_KEEP = 5
 
 # ── validate 死结软熔断（纯逻辑，可独立单测） ──
 # P1-E：同一校验错误连报 22 次、80 步耗尽。这里只产出「引导文案」由主循环注入
@@ -205,6 +212,19 @@ class AgentRuntime:
             pass
 
     # ── 结果持久化：代码改动会冷启动进程，内存里的 job 状态会丢 ──
+    @staticmethod
+    def _job_brief(d: Dict[str, Any]) -> Dict[str, Any]:
+        """把一份 job 数据压成留痕摘要（滚动历史里每项只保留这些字段）。"""
+        tools = d.get("tools")
+        return {
+            "job_id": d.get("job_id"),
+            "state": d.get("state"),
+            "summary": str(d.get("summary") or "")[:400],
+            "last_tool_error": str(d.get("last_tool_error") or "")[:400],
+            "tools": list(tools)[-200:] if isinstance(tools, list) else [],
+            "ts": float(d.get("finished_at") or d.get("started_at") or 0) or time.time(),
+        }
+
     def persist(self):
         try:
             data = {
@@ -222,6 +242,24 @@ class AgentRuntime:
                 "validation": self.validation or {},
                 "objective_diff": self.objective_diff or [],
             }
+            # 滚动留痕（ENG-P0-022）：recent_jobs 保留最近 RECENT_JOBS_KEEP 个 job 的
+            # {job_id,state,summary,last_tool_error,tools,ts}，最新的在前；顶层字段仍是
+            # 当前 job（restore(job_id) 与前端读法都不变）。
+            prev = []
+            try:
+                old = json.loads(RESULT_FILE.read_text(encoding="utf-8"))
+                if isinstance(old, dict):
+                    if isinstance(old.get("recent_jobs"), list):
+                        prev = old["recent_jobs"]
+                    elif old.get("job_id"):
+                        prev = [self._job_brief(old)]  # 兼容旧格式（只存了一个 job）
+            except Exception:
+                prev = []
+            cur = self._job_brief(data)
+            recent = [cur] + [x for x in prev
+                              if isinstance(x, dict)
+                              and str(x.get("job_id")) != str(cur.get("job_id"))]
+            data["recent_jobs"] = recent[:RECENT_JOBS_KEEP]
             tmp = RESULT_FILE.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, RESULT_FILE)

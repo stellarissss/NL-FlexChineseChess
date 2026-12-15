@@ -23,6 +23,11 @@ index_of/sort/for_each/simulate）与 def 的 `code` 形参，实参不立即求
 game/self/dest/from/captured/action/piece_type/it/idx/acc）或当前可见的本地绑定
 （def 形参 / lambda 形参 / let 绑定，含嵌套作用域）。都不认识 → E_REF_UNRESOLVED
 （带 path + 最相近名字建议）。以前未知名静默得 null，会把 goal 写恒假/恒真（同 C2 实案）。
+
+数值算子类型（运行期校验，ENG-P0-022）：+ - * / % min max abs floor 与 < <= > >= 只接
+数字/null/bool；操作数是列表/记录/字符串 → LangError（含算子名 + 实际类型 + 修法提示）。
+列表要计数先写 {"len": …}（take_while/filter/map/ray/slice 返回的是列表），拼接列表用
+concat、拼接字符串用 cat。== != 仍为宽松比较（可判列表相等）。快路径与 ops.py 同口径。
 """
 from __future__ import annotations
 
@@ -31,7 +36,7 @@ import operator as _op
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .geometry import sym_expand as _sym_expand
-from .ops import OPS, SPECIAL_FORMS, _num, _seq
+from .ops import OPS, SPECIAL_FORMS, _num, _num_args, _seq
 from .runtime import Env, Fn, LangError, lookup as _env_lookup
 
 _TRUE_FN = Fn(lambda env: True, None)
@@ -570,9 +575,10 @@ def _fast_op(name: str, args: Sequence[Callable]) -> Optional[Callable]:
         if name == "not":
             return lambda env: not a(env)
         if name == "abs":
-            return lambda env: abs(_num(a(env)))
+            # 与 ops._o_abs 同口径：_num_args 拒绝列表/记录/字符串（ENG-P0-022）
+            return lambda env: abs(_num_args("abs", (a(env),))[0])
         if name == "-":
-            return lambda env: -_num(a(env))
+            return lambda env: -_num_args("-", (a(env),))[0]
         if name == "len":
             def _len(env):
                 x = a(env)
@@ -592,28 +598,27 @@ def _fast_op(name: str, args: Sequence[Callable]) -> Optional[Callable]:
     if name == "!=":
         return lambda env: a(env) != b(env)
     if name in ("<", "<=", ">", ">="):
-        # 整数（最常见的比较对象）直接比，省掉 _num 的两次函数调用；其余走 _num 口径
+        # 整数（最常见的比较对象）直接比；其余走 ops._num_args 严格口径
+        # （列表/记录/字符串参与比大小 → LangError，ENG-P0-022）
         _cmp = {"<": _op.lt, "<=": _op.le, ">": _op.gt, ">=": _op.ge}[name]
 
-        def _compare(env, _f=_cmp):
+        def _compare(env, _f=_cmp, _nm=name):
             x = a(env)
             y = b(env)
             if type(x) is int and type(y) is int:
                 return _f(x, y)
-            return _f(_num(x), _num(y))
+            nx, ny = _num_args(_nm, (x, y))
+            return _f(nx, ny)
         return _compare
     if name == "+":
         def _add(env):
             x = a(env)
             y = b(env)
-            tx = type(x)
-            if tx is int and type(y) is int:
+            if type(x) is int and type(y) is int:
                 return x + y
-            if tx is list or tx is tuple or tx is str:
-                out = list(x)
-                out.extend(_seq(y))
-                return out
-            return _num(x) + _num(y)
+            # 不做列表/字符串拼接（拼接用 concat / cat）；列表计数先 {"len": …}
+            nx, ny = _num_args("+", (x, y))
+            return nx + ny
         return _add
     if name == "-":
         def _sub(env):
@@ -621,7 +626,8 @@ def _fast_op(name: str, args: Sequence[Callable]) -> Optional[Callable]:
             y = b(env)
             if type(x) is int and type(y) is int:
                 return x - y
-            return _num(x) - _num(y)
+            nx, ny = _num_args("-", (x, y))
+            return nx - ny
         return _sub
     if name == "*":
         def _mul(env):
@@ -629,21 +635,22 @@ def _fast_op(name: str, args: Sequence[Callable]) -> Optional[Callable]:
             y = b(env)
             if type(x) is int and type(y) is int:
                 return x * y
-            return _num(x) * _num(y)
+            nx, ny = _num_args("*", (x, y))
+            return nx * ny
         return _mul
     if name == "/":
         def _div(env):
-            y = _num(b(env))
-            if y == 0:
+            nx, ny = _num_args("/", (a(env), b(env)))
+            if ny == 0:
                 return 0
-            return _num(a(env)) / y
+            return nx / ny
         return _div
     if name == "%":
         def _mod(env):
-            y = _num(b(env))
-            if y == 0:
+            nx, ny = _num_args("%", (a(env), b(env)))
+            if ny == 0:
                 return 0
-            return _num(a(env)) % y
+            return nx % ny
         return _mod
     if name == "min":
         def _min(env):
@@ -651,9 +658,8 @@ def _fast_op(name: str, args: Sequence[Callable]) -> Optional[Callable]:
             y = b(env)
             if type(x) is int and type(y) is int:
                 return x if x < y else y
-            x = _num(x)
-            y = _num(y)
-            return x if x < y else y
+            nx, ny = _num_args("min", (x, y))
+            return nx if nx < ny else ny
         return _min
     if name == "max":
         def _max(env):
@@ -661,9 +667,8 @@ def _fast_op(name: str, args: Sequence[Callable]) -> Optional[Callable]:
             y = b(env)
             if type(x) is int and type(y) is int:
                 return x if x > y else y
-            x = _num(x)
-            y = _num(y)
-            return x if x > y else y
+            nx, ny = _num_args("max", (x, y))
+            return nx if nx > ny else ny
         return _max
     if name == "in":
         def _in(env):

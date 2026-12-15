@@ -676,10 +676,67 @@ def t_engine_generic():
     check("engine.same_class_three_games", len(kinds) == 3, kinds)
 
 
+# ── 静默语义错误 → 显式报错（ENG-P0-022）────────────────────────────────
+def t_semantic_errors_explicit():
+    """开局无合法动作 / goal 里的列表算术 → selftest 必须硬拦并给出可执行提示。"""
+    # (1) C2 类：落点 def 恒空（ray pass=false 的后果）→「开局没有任何合法动作」硬错误
+    #     othello 夹具带 turn.skip（与 C2 草稿同形）：错误里要说明 skip 救不了 + ray 提示
+    noact = othello_game()
+    noact["defs"]["legal_place"]["body"] = []
+    d = _run_selftest(_mk_selftest_root(noact), 4)
+    errs = " ".join(d.get("errors") or [])
+    check("selftest.opening_no_action_blocked",
+          d.get("ok") is False and "开局没有任何合法动作" in errs, errs[:240])
+    check("selftest.opening_no_action_hints",
+          "turn.skip" in errs and "ray" in errs and "place_targets" in errs, errs[:300])
+
+    # (2) 单方无动作（turn.legal 只对 black 恒假）不是「双方都没动作」→ 不得误报
+    one = gomoku_game(5)
+    one["turn"]["legal"] = {"if": [{"==": [{"var": "side"}, "black"]}, False, True]}
+    d_one = _run_selftest(_mk_selftest_root(one), 4)
+    errs_one = " ".join(d_one.get("errors") or [])
+    check("selftest.single_side_no_action_not_flagged",
+          "开局没有任何合法动作" not in errs_one, errs_one[:240])
+
+    # (3) 正常黑白棋（turn.skip 自动跳过无子可下一方）→ 零误报
+    d_ok = _run_selftest(_mk_selftest_root(othello_game()), 4)
+    check("selftest.othello_skip_no_false_positive",
+          d_ok.get("ok") is True and not d_ok.get("errors"), d_ok.get("errors"))
+
+    # (4) C1 类：goal.when 里做列表算术/比较 → evaluate_goals 会静默吞掉 LangError，
+    #     goal_lang_errors 必须把原始错误硬报出来（开局就成立）
+    bad = gomoku_game(5)
+    bad["goal"]["win"] = [{
+        "id": "list_ge", "priority": 1, "for": "$side",
+        "when": {">=": [{"filter": [{"var": "pieces"},
+                                    {"==": [{"var": "it.side"}, {"var": "side"}]}]}, 1]},
+    }]
+    d_bad = _run_selftest(_mk_selftest_root(bad), 4)
+    errs_bad = " ".join(d_bad.get("errors") or [])
+    check("selftest.goal_lang_error_blocked",
+          d_bad.get("ok") is False and "语义错误" in errs_bad
+          and "goal.win" in errs_bad and "列表" in errs_bad, errs_bad[:300])
+
+    # (5) 只在走子后才触发的语义错误（C1 实案：≥2 子才会走到 line.len）→ 走子探针要抓到
+    late = gomoku_game(5)
+    late["goal"]["win"] = [{
+        "id": "late_err", "priority": 1, "for": "$side",
+        "when": {"if": [{">": [{"len": {"var": "pieces"}}, 1]},
+                        {">=": [{"filter": [{"var": "pieces"},
+                                            {"==": [{"var": "it.side"}, {"var": "side"}]}]}, 1]},
+                        False]},
+    }]
+    d_late = _run_selftest(_mk_selftest_root(late), 4)
+    errs_late = " ".join(d_late.get("errors") or [])
+    check("selftest.goal_lang_error_after_move",
+          d_late.get("ok") is False and "语义错误" in errs_late
+          and "goal.win" in errs_late, errs_late[:300])
+
+
 def main() -> int:
     for fn in (t_gomoku, t_othello, t_doubeast, t_engine_generic,
                t_validation_gates, t_fast_path_gate, t_place_target_warning,
-               t_place_collinear_warning):
+               t_place_collinear_warning, t_semantic_errors_explicit):
         try:
             fn()
         except Exception as e:

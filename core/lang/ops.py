@@ -84,6 +84,48 @@ def _num(v) -> float:
         return 0
 
 
+# 数值算子的类型诊断（ENG-P0-022）。列表/记录/字符串参与 + - * / % 或比大小必须报错，
+# 不能静默（QA-LIVE-005 C1 五子棋实案：line.len 用 + 把两个列表拼起来，>= 对列表恒 false，
+# 连五永远不判胜却没人报错）。
+_CN_TYPE = {"list": "列表", "record": "记录", "string": "字符串"}
+_NUM_HINTS = {
+    "list": ("数值算子只接数字/null/bool；列表要计数先写 {\"len\": …}"
+             "（take_while / filter / map / ray / slice 返回的是列表），要拼接用 concat"),
+    "record": ("记录不能参与数值运算：先取字段，如 {\"var\": \"p.side\"} 或 "
+               "{\"var\": \"p.position.0\"}"),
+    "string": ("字符串不能参与数值运算：拼接用 cat、取长度用 len、"
+               "要数字先用 {\"index\": …} 取列表元素"),
+}
+
+
+def _type_tag(v) -> str:
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "bool"
+    if isinstance(v, (int, float)):
+        return "number"
+    if isinstance(v, (list, tuple)):
+        return "list"
+    if isinstance(v, dict):
+        return "record"
+    if isinstance(v, str):
+        return "string"
+    return type(v).__name__
+
+
+def _num_args(op: str, values) -> List[float]:
+    """数值算子的操作数检查：null/bool/number 沿用 _num 口径；list/record/string → LangError。"""
+    vals = list(values)
+    tags = [_type_tag(v) for v in vals]
+    bad = [t for t in tags if t in _CN_TYPE]
+    if bad:
+        names = "、".join(dict.fromkeys(_CN_TYPE[t] for t in bad))
+        raise LangError(
+            f"算子 {op!r} 不能作用于{names}（收到 {', '.join(tags)}）：{_NUM_HINTS[bad[0]]}")
+    return [_num(v) for v in vals]
+
+
 def _truthy(v) -> bool:
     if v is None or v is False:
         return False
@@ -128,24 +170,28 @@ def _o_ne(env, a):
     return a[0] != a[1]
 
 
-@_op("<", ("a", "b"), doc="小于")
+@_op("<", ("a", "b"), doc="小于（只接数值/null/bool；列表/记录/字符串报错，列表先取 len）")
 def _o_lt(env, a):
-    return _num(a[0]) < _num(a[1])
+    x, y = _num_args("<", a)
+    return x < y
 
 
-@_op("<=", ("a", "b"), doc="小于等于")
+@_op("<=", ("a", "b"), doc="小于等于（只接数值/null/bool；列表/记录/字符串报错，列表先取 len）")
 def _o_le(env, a):
-    return _num(a[0]) <= _num(a[1])
+    x, y = _num_args("<=", a)
+    return x <= y
 
 
-@_op(">", ("a", "b"), doc="大于")
+@_op(">", ("a", "b"), doc="大于（只接数值/null/bool；列表/记录/字符串报错，列表先取 len）")
 def _o_gt(env, a):
-    return _num(a[0]) > _num(a[1])
+    x, y = _num_args(">", a)
+    return x > y
 
 
-@_op(">=", ("a", "b"), doc="大于等于")
+@_op(">=", ("a", "b"), doc="大于等于（只接数值/null/bool；列表/记录/字符串报错，列表先取 len）")
 def _o_ge(env, a):
-    return _num(a[0]) >= _num(a[1])
+    x, y = _num_args(">=", a)
+    return x >= y
 
 
 @_op("in", ("x", "collection"), doc="x 是否属于集合（列表/字符串）")
@@ -161,71 +207,69 @@ def _o_in(env, a):
         return False
 
 
-@_op("+", ("a", "b", "..."), doc="数值相加；若第一项是列表则拼接列表", variadic=True, min_args=1)
+@_op("+", ("a", "b", "..."),
+      doc="数值相加（只接数值/null/bool）；列表/记录/字符串报错：计数先 {\"len\": …}，"
+          "拼接列表用 concat，拼接字符串用 cat",
+      variadic=True, min_args=1)
 def _o_add(env, a):
-    first = a[0]
-    if isinstance(first, (list, tuple)):
-        out = list(first)
-        for v in a[1:]:
-            out.extend(_seq(v))
-        return out
     total = 0
-    for v in a:
-        total += _num(v)
+    for v in _num_args("+", a):
+        total += v
     return total
 
 
-@_op("-", ("a", "b"), doc="a-b（单参取负）", min_args=1, max_args=2)
+@_op("-", ("a", "b"), doc="a-b（单参取负）；只接数值/null/bool", min_args=1, max_args=2)
 def _o_sub(env, a):
-    if len(a) == 1:
-        return -_num(a[0])
-    return _num(a[0]) - _num(a[1])
+    vals = _num_args("-", a)
+    if len(vals) == 1:
+        return -vals[0]
+    return vals[0] - vals[1]
 
 
-@_op("*", ("a", "b", "..."), doc="数值相乘", variadic=True, min_args=1)
+@_op("*", ("a", "b", "..."), doc="数值相乘（只接数值/null/bool）", variadic=True, min_args=1)
 def _o_mul(env, a):
     total = 1
-    for v in a:
-        total *= _num(v)
+    for v in _num_args("*", a):
+        total *= v
     return total
 
 
-@_op("/", ("a", "b"), doc="a/b（除零得 0）")
+@_op("/", ("a", "b"), doc="a/b（除零得 0；只接数值/null/bool）")
 def _o_div(env, a):
-    b = _num(a[1])
+    x, b = _num_args("/", a)
     if b == 0:
         return 0
-    return _num(a[0]) / b
+    return x / b
 
 
-@_op("%", ("a", "b"), doc="取余（除零得 0）")
+@_op("%", ("a", "b"), doc="取余（除零得 0；只接数值/null/bool）")
 def _o_mod(env, a):
-    b = _num(a[1])
+    x, b = _num_args("%", a)
     if b == 0:
         return 0
-    return _num(a[0]) % b
+    return x % b
 
 
-@_op("min", ("a", "b", "..."), doc="最小值", variadic=True, min_args=1)
+@_op("min", ("a", "b", "..."), doc="最小值（只接数值/null/bool）", variadic=True, min_args=1)
 def _o_min(env, a):
-    vals = [_num(v) for v in a]
+    vals = _num_args("min", a)
     return min(vals) if vals else 0
 
 
-@_op("max", ("a", "b", "..."), doc="最大值", variadic=True, min_args=1)
+@_op("max", ("a", "b", "..."), doc="最大值（只接数值/null/bool）", variadic=True, min_args=1)
 def _o_max(env, a):
-    vals = [_num(v) for v in a]
+    vals = _num_args("max", a)
     return max(vals) if vals else 0
 
 
-@_op("abs", ("x",), doc="绝对值")
+@_op("abs", ("x",), doc="绝对值（只接数值/null/bool）")
 def _o_abs(env, a):
-    return abs(_num(a[0]))
+    return abs(_num_args("abs", a)[0])
 
 
-@_op("floor", ("x",), doc="向下取整")
+@_op("floor", ("x",), doc="向下取整（只接数值/null/bool）")
 def _o_floor(env, a):
-    return math.floor(_num(a[0]))
+    return math.floor(_num_args("floor", a)[0])
 
 
 # ── 集合 ──────────────────────────────────────────────────────────

@@ -89,10 +89,10 @@ SYSTEM_CORE = r"""
       pieces（存活棋子）/ vars（状态变量）/ turn / move_history / game
   调用点上下文：self（当前棋子）/ dest（目标格）/ captured / from / action（动作记录，
       含 type/to/from/side）/ piece_type（落子类型）
-      —— **effects 的 when/do 可用 self/dest/from/captured/action**（问落到哪用 action.to/dest；
-      回合类事件无 action，值为 null）。
+      —— **effects 的 when/do 可用 self/dest/from/captured/action**（落到哪看 action.to/dest，
+      回合类事件为 null）。
   迭代：it（当前元素）/ idx（下标）/ acc（reduce 累加器）
-  def 参数按名取；let 是局部绑定。
+  def 参数按名取；let 局部绑定。
   名字是**有限清单**，无魔法名。{"var":"名字"} 写错（opponent 写成 other）编译报错并给
   suggestion；但**能编译 ≠ 语义对** —— 自查每个 var 指哪一方（当前方 side / 对方 opponent）。
 
@@ -104,12 +104,14 @@ SYSTEM_CORE = r"""
        —— 谓词类（map/filter/find/any/all/count/sum/reduce/take_while/drop_while 等）都吃
           「一个列表 + 一段表达式」，用 it 指当前元素、idx 指下标，reduce 另有 acc。
           take_while(list, pred) = **从开头连续满足 pred 的那个前缀，遇第一个不满足即停**
-          （不是筛出全部满足的；要筛全表用 filter）。
+          （不是筛全部满足的；筛全表用 filter）。
+          ⚠ 上面这些（take_while/filter/map/ray…）返回的**都是列表**：要个数包 {"len": …}，别把
+          列表直接喂给 + - * / 或 < <= > >=（类型报错）；拼表用 concat。
   字符串 cat split contains
   几何 piece_at(pos) · in_bounds(pos) · region(name, side?) · neighbors(pos) · ray(pos, dir, max?, pass?)
-       —— ray 沿 dir 逐格返回；**默认遇首个棋子即停（该格也纳入）**，所以不穿透时最多看到
-          最近那一个棋子。max=格数上限（省略/负数=不限）；**pass=true 才穿透棋子走完整条射线**
-          （只受边界/max 限制）。要「整条线 / 最长连续段」必须 pass=true。
+       —— ray 沿 dir **从下一格起**返回（**不含起点 pos**）；**默认遇首个棋子即停（该格也纳入）**，
+          不穿透最多看到最近一子。max=格数上限（省略/负数=不限）；**pass=true 才穿透棋子走完
+          整条射线**（只受边界/max 限制）；「整条线/最长连续段」必须 pass=true。
   规则/状态读 legal_moves(piece) · simulate(action) · random(n) · can_act(side)
   状态写（**只能出现在 effects 的 do 列表里**）：
        set_piece(fields) · spawn{type,pos,side?,name?} · kill(piece) · flip(piece) ·
@@ -239,7 +241,9 @@ finish）。validate 的 errors 必须修完、warnings 逐条核实，**不许�
  ② 消歧：列至少两种解读，按「破坏性最小 / 最合棋类常识 / 可逆」排序取舍，并在 summary
     一句话写明选了哪种。
  ③ 后果预演：这么改之后，开局每个棋子还有没有合法动作？原本能到的格子还能不能到？
-    答不上来就 compile_rules 让它替你算（编译器是最便宜的探针），别等 validate 才暴露。
+    答不上来就 compile_rules 让它算（编译器是最便宜的探针），别等 validate 才暴露。
+    按规则走一步：开局可行动方**至少 1 个合法动作**（除非刻意 skip）；为 0 就查
+    place_targets / moves / ray 的 pass / 谓词方向。
  ④ 谓词与落点自查（最高频两种写错）：
     · 谓词方向：take_while/drop_while 顺序走、遇首个不满足即停；数「连续同方/对方棋子」时
       核对 pred 的阵营（== side 还是 != side）与方向 —— 取反会静默变成「永取空/永取全程」。

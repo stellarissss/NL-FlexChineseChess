@@ -114,6 +114,90 @@ def t_atoms():
 
 
 # ── var / let / if / 作用域 ─────────────────────────────────────────────
+# ── 数值算子类型严格化（ENG-P0-022）──────────────────────────────────
+def t_numeric_strict():
+    """+ - * / % min max abs floor 与 < <= > >= 遇列表/记录/字符串必须抛 LangError。
+
+    种子（QA-LIVE-005 C1 五子棋草稿）：line.len 用 + 拼两个 take_while 返回的列表、
+    five.at 用 >= 比较列表 → 静默恒 false，连五永远判不赢却零报错。
+    """
+    def err_of(expr, **params):
+        try:
+            return None, ev(expr, **params)
+        except LangError as e:
+            return str(e), None
+
+    # ① 列表参与算术 / 比大小 → LangError（含算子名 + 实际类型 + 提示）
+    msg, _ = err_of({"-": [V("a"), 1]}, a=[1, 2])
+    check("num.list_sub_err",
+          bool(msg) and "'-'" in msg and "列表" in msg and "list" in msg
+          and "len" in msg, msg)
+    msg, _ = err_of({"+": [V("a"), V("b")]}, a=[1, 2], b=[3, 4])
+    check("num.list_add_err",
+          bool(msg) and "'+'" in msg and "列表" in msg and "concat" in msg, msg)
+    msg, _ = err_of({"+": [V("a"), 2, 3]}, a=[1])            # 三参走 ops.py 路径
+    check("num.list_add_variadic_err",
+          bool(msg) and "'+'" in msg and "列表" in msg, msg)
+    msg, _ = err_of({"*": [V("a"), 2]}, a=[1])
+    check("num.list_mul_err", bool(msg) and "'*'" in msg and "列表" in msg, msg)
+    msg, _ = err_of({"/": [V("a"), 2]}, a=[1])
+    check("num.list_div_err", bool(msg) and "'/'" in msg and "列表" in msg, msg)
+    msg, _ = err_of({"%": [V("a"), 2]}, a=[1])
+    check("num.list_mod_err", bool(msg) and "'%'" in msg and "列表" in msg, msg)
+    msg, _ = err_of({">=": [V("a"), 5]}, a=[1, 2])
+    check("num.list_ge_err",
+          bool(msg) and "'>='" in msg and "列表" in msg and "list" in msg, msg)
+    msg, _ = err_of({"<": [V("a"), V("b")]}, a=[1], b=2)
+    check("num.list_lt_err", bool(msg) and "'<'" in msg and "列表" in msg, msg)
+    msg, _ = err_of({"abs": V("a")}, a=[1])
+    check("num.list_abs_err", bool(msg) and "abs" in msg and "列表" in msg, msg)
+    msg, _ = err_of({"min": [V("a"), 1]}, a=[1])
+    check("num.list_min_err", bool(msg) and "min" in msg and "列表" in msg, msg)
+    msg, _ = err_of({"-": V("a")}, a=[1])                    # 单参取负快路径
+    check("num.list_neg_err", bool(msg) and "'-'" in msg and "列表" in msg, msg)
+
+    # ② 字符串不再参与算术（拼接用 cat / concat）
+    msg, _ = err_of({"+": [V("a"), "b"]}, a="a")
+    check("num.str_add_err",
+          bool(msg) and "'+'" in msg and "字符串" in msg and "cat" in msg, msg)
+    msg, _ = err_of({"<": [V("a"), "b"]}, a="a")
+    check("num.str_cmp_err", bool(msg) and "'<'" in msg and "字符串" in msg, msg)
+
+    # ③ 记录不参与数值运算（先取字段）
+    msg, _ = err_of({"let": {"bind": {"r": {"x": 1, "y": 2}},
+                             "in": {"+": [V("r"), 1]}}})
+    check("num.record_add_err",
+          bool(msg) and "'+'" in msg and "记录" in msg and "record" in msg, msg)
+
+    # ④ == / != 保持宽松：列表/记录/字符串判等照旧
+    check("num.eq_lenient",
+          ev({"==": [V("a"), V("b")]}, a=[1, 2], b=[1, 2]) is True
+          and ev({"==": [V("a"), V("b")]}, a=[1, 2], b=[2, 1]) is False
+          and ev({"!=": [V("a"), V("b")]}, a={"x": 1}, b={"x": 1}) is False
+          and ev({"==": [V("a"), V("b")]}, a="red", b="red") is True)
+
+    # ⑤ 正常数值（int / float / null / bool）不受影响
+    check("num.numeric_ok",
+          ev({"+": [V("a"), V("b")]}, a=1, b=2) == 3
+          and ev({"-": [V("a"), V("b")]}, a=5, b=2) == 3
+          and ev({"*": [V("a"), V("b")]}, a=1.5, b=2) == 3.0
+          and ev({"/": [V("a"), V("b")]}, a=7, b=2) == 3.5
+          and ev({"%": [V("a"), V("b")]}, a=7, b=3) == 1
+          and ev({"+": [1, 2, 3]}) == 6
+          and ev({"<=": [V("a"), V("b")]}, a=1.5, b=1.5) is True
+          and ev({"min": [3, 1, 2]}) == 1 and ev({"max": [3, 1, 2]}) == 3
+          and ev({"-": V("a")}, a=4) == -4)
+    check("num.null_bool_ok",
+          ev({"+": [None, 2]}) == 2 and ev({"-": [None, 3]}) == -3
+          and ev({"*": [True, 5]}) == 5 and ev({"<=": [None, 1]}) is True)
+
+    # ⑥ 列表连接 / 字符串拼接仍走专用算子（显式口径，不留暗门）
+    check("num.concat_cat_still_work",
+          ev({"concat": [[1], [2]]}) == [1, 2]
+          and ev({"cat": ["a", "b"]}) == "ab"
+          and ev({"len": [V("a")]}, a=[1, 2, 3]) == 3)
+
+
 def t_scope():
     check("var.param", ev(V("a"), a=7) == 7)
     check("var.path.list", ev(V("a.1"), a=[1, 2]) == 2)
@@ -769,7 +853,7 @@ def t_compile_perf():
 
 
 def main() -> int:
-    for fn in (t_atoms, t_scope, t_collections, t_var_scope, t_geometry, t_rule_read,
+    for fn in (t_atoms, t_numeric_strict, t_scope, t_collections, t_var_scope, t_geometry, t_rule_read,
                t_state_writes, t_effect_action_bind, t_compile_errors, t_budget,
                t_compile_perf):
         try:

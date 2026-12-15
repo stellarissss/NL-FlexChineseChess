@@ -132,6 +132,136 @@ def opening_terminal_errors(eng, state) -> list:
     return errs
 
 
+def opening_no_action_errors(eng, state) -> list:
+    """「开局没有任何合法动作」硬校验（ENG-P0-022）。
+
+    2026-12 线上事故（QA-LIVE-005 C2 黑白棋草稿）：rev.flips 写
+    `ray(pos, dir, -1, false)`（pass=false 遇子即停 → 恒空）→ 开局 0 个合法落点；
+    而 goal.draw 在空局面就成立，selftest 先报了「开局即终局」，Agent 便一直去改
+    goal，没往落点表达式上看。旧随机对局循环里虽然也会报「对局卡死」，但那要等
+    开局签名/探针/稳定性都跑完，且错误跟着「对局卡死」措辞走，指不到 ray/take_while。
+
+    判定口径（宁松不误报）：
+      · 只统计「引擎声明的可行动方」的 legal_actions —— **单方无动作不报**（另一方
+        还能走，且 turn.skip 会在换手时自动跳过这一方，属正常设计）；
+      · 任何一方有动作 → 不报；
+      · 任何一方 ai_action 能给出动作 → 不报（AI 代走类设计）；
+      · 只有「所有可行动方都没有任何合法动作、AI 也不代走」才硬拦。
+    注：turn.skip 只在 apply_action 结算换手时求值，开局就没有动作时走不到换手，
+    skip 救不了（文案里会点明）。
+    """
+    errs = []
+    if not isinstance(state, dict):
+        return errs
+    sides = _actable(eng, state)
+    if not sides:
+        return errs
+    # 「所有方都没动作」按全部阵营算（不只当前可行动方）：只要还有任何一方能走，
+    # 就不算「开局没有任何合法动作」（单方无动作是 turn.skip / 判负兜底的事，不在此报）。
+    all_sides = [x for x in (getattr(eng, "sides", None) or []) if isinstance(x, str) and x]
+    check_sides = sides if any(x not in all_sides for x in sides) else (all_sides or sides)
+    total = 0
+    detail = []
+    for s in check_sides:
+        try:
+            acts = [a for a in (eng.legal_actions(state, side=s) or [])
+                    if isinstance(a, dict)]
+        except Exception:
+            acts = []
+        total += len(acts)
+        n_cand = None
+        if hasattr(eng, "candidate_actions"):
+            try:
+                cand = eng.candidate_actions(state, side=s)
+                n_cand = len(cand) if isinstance(cand, (list, tuple)) else None
+            except Exception:
+                n_cand = None
+        detail.append(f"{s}: legal={len(acts)}"
+                      + (f", candidate={n_cand}" if n_cand is not None else ""))
+    if total > 0:
+        return errs
+    # AI 代走：开局无动作但对局能由 ai_action 启动 → 不算卡死
+    for s in sides:
+        try:
+            if hasattr(eng, "ai_action") and eng.ai_action(state, s):
+                return errs
+        except Exception:
+            continue
+    extra = []
+    try:
+        rules = getattr(eng, "rules", None)
+        turn = getattr(rules, "turn", None) or {}
+        if turn.get("skip") is not None:
+            extra.append("游戏声明了 turn.skip，但 turn.skip 只在换手（apply_action 结算）时求值，"
+                         "开局所有方都没有动作就走不到换手 —— 先把可下的动作修出来。")
+    except Exception:
+        pass
+    inter = str(getattr(eng, "interaction", "") or "")
+    if inter == "place":
+        extra.append("落点类（place）排查顺序：① place_targets（棋子级优先，其次顶层）是否恒返回空 —— "
+                     "先单独求值看长度（{\"len\": …}）；② 落点 def 里的 ray(origin, dir, len, pass)："
+                     "pass 默认 false = 遇子即停，要贯通整条线（黑白棋夹子/五子棋连子线）必须传 true；"
+                     "③ take_while/drop_while/filter 的谓词方向是否写反（遇到第一项就 false → 列表恒空）；"
+                     "④ 手写嵌套 map 造坐标网格时内层 it/idx 遮蔽外层。")
+    elif inter:
+        extra.append("走子类（move）排查顺序：pieces.<type>.moves 是否为空 / 表达式恒返回空列表；"
+                     "moves 里引用的 def 是否恒空；turn.legal 是否把动作全过滤掉。")
+    msg = ("开局没有任何合法动作（对局卡死）：可行动方 " + "；".join(detail)
+           + "。所有可行动方在开局都没有任何合法动作，对局从起点就没法开始。")
+    if extra:
+        msg += "\n" + "".join(extra)
+    hint = stuck_hints(eng, state, sides)
+    if hint:
+        msg += "\n" + hint
+    errs.append(msg)
+    return errs
+
+
+def goal_lang_errors(eng, state) -> list:
+    """goal.when 里的语义错误显式暴露（ENG-P0-022）。
+
+    种子（QA-LIVE-005 C1 五子棋草稿）：five.at 用 >= 去比较列表、line.len 用 + 把两个
+    take_while 返回的列表拼在一起 → evaluate_goals 里 `except LangError: hit = False`
+    把语义错误吞掉：连五永远判不赢，也永远没有任何报错，selftest 一路全绿。
+
+    这里用与引擎完全相同的口径（_make_runtime + _root + g['when']）把各 section 的
+    条件直接求值一次，LangError 原样硬报出来（不影响正常求值结果）。
+    """
+    out = []
+    try:
+        from core.lang.runtime import LangError
+    except Exception:
+        return out
+    goal = getattr(getattr(eng, "rules", None), "goal", None)
+    if not isinstance(goal, dict):
+        return out
+    try:
+        rt = eng._make_runtime(state)
+    except Exception:
+        return out
+    actor = state.get("current_turn") if isinstance(state, dict) else None
+    for section in ("win", "lose", "draw"):
+        for g in (goal.get(section) or []):
+            try:
+                side = actor
+                if hasattr(eng, "_goal_side"):
+                    side = eng._goal_side(g.get("for"), actor)
+                env = eng._root(rt, state, side=side, actor=actor)
+                g["when"](env)
+            except LangError as e:
+                out.append(
+                    f"goal.{section}（id={g.get('id')!r}）求值抛出语义错误：{e}。"
+                    "引擎 evaluate_goals 会把 LangError 当作条件不成立吞掉 → 该胜负/和棋条件"
+                    "永远不成立（对局静默错判 / 该赢的不赢）。检查该条件用到的 defs："
+                    "take_while / filter / map / ray / slice 返回的是列表，参与 + - 或 >= "
+                    "比较前要先 {\"len\": …} 计数。")
+                if len(out) >= 2:
+                    return out
+            except Exception:
+                continue
+    return out
+
+
 def stuck_hints(eng, state, sides) -> str:
     """「对局卡死」的可行动作诊断建议（只读、纯静态，不改变判定）。
 
@@ -591,9 +721,13 @@ def main() -> int:
                     errors.append(f"棋子 {p.get('id')} 坐标越界: {pos}")
                     break
 
-    # ── 开局即终局硬校验：new_state() 已经 ended / 已满足胜负条件 ──
+    # ── 开局硬校验（ENG-P0-022）：没有任何合法动作 / 开局即终局 / goal 里的语义错误 ──
+    # 三条都跑（不互相短路）：C2 黑白棋草稿里「开局无动作」和「开局即终局」同时成立，
+    # 两条都报出来，Agent 才看得见根因（落点表达式 ray pass=false）而不只盯着 goal 改。
     if not errors:
+        errors.extend(opening_no_action_errors(eng, state))
         errors.extend(opening_terminal_errors(eng, state))
+        errors.extend(goal_lang_errors(eng, state))
 
     # ── 落点软警告：落子类棋子没写 place_targets（全盘空格都算落点）── 只警告不拦
     if not errors:
@@ -766,6 +900,10 @@ def main() -> int:
                         errors.append(f"ai_action 给出的动作被 apply 拒绝（{e}）："
                                       f"{_where(state, a)}")
                         break
+                    if applied <= 6 or applied % 5 == 0:
+                        errors.extend(goal_lang_errors(eng, state))
+                    if errors:
+                        break
                     continue
 
                 side, a = random.choice(pool)
@@ -775,6 +913,13 @@ def main() -> int:
                 try:
                     eng.apply_action(state, a)
                     applied += 1
+                    # goal 语义错误探针（ENG-P0-022）：evaluate_goals 会把 LangError
+                    # 当作「条件不成立」吞掉（C1 实案：连五永远判不赢却零报错），
+                    # 这里在走子后直接求值一次 goal，把被吞的 LangError 硬报出来。
+                    if applied <= 6 or applied % 5 == 0:
+                        errors.extend(goal_lang_errors(eng, state))
+                    if errors:
+                        break
                 except Exception as e:
                     rejected += 1
                     # 回滚到动作前：apply 半途抛错可能已污染 state，不回滚会让
@@ -805,6 +950,8 @@ def main() -> int:
                     if rejected > 3:
                         errors.append(f"连续非法动作（{rejected} 次，均已回滚）：{reject_detail}")
                         break
+            if not errors and plies > 0:
+                errors.extend(goal_lang_errors(eng, state))
             # AI 一步（若实现）
             if plies > 0 and not errors and (state.get("game_status") or {}).get("state") != "ended":
                 sides = _actable(eng, state)
