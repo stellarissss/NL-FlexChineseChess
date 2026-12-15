@@ -383,7 +383,7 @@ def t_validation_gates():
     errs_filt = " ".join(d_filt.get("errors") or [])
     check("selftest.stuck_hint_turn_legal",
           d_filt.get("ok") is False and "turn.legal" in errs_filt, errs_filt[:240])
-    # (5) 首手即终局（C2 类缺陷的另一形态）→ 软告警（只 warning 不 error）
+    # (5) 首手即终局（C2 类缺陷的另一形态）→ 硬错误（ENG-P0-026：原为 warning 放行）
     tiny = {
         "_schema": "v4", "meta": {"name": "tiny-two", "version": "4.0.0"},
         "board": {"size": [3, 3]},
@@ -400,9 +400,20 @@ def t_validation_gates():
         "ai": {"difficulty": "medium", "human_side": "red"},
     }
     d_early = _run_selftest(_mk_selftest_root(tiny), 4)
+    errs_early = " ".join(d_early.get("errors") or [])
     warns_early = " ".join(d_early.get("warnings") or [])
-    check("selftest.early_end_warning_only",
-          d_early.get("ok") is True and "分出胜负" in warns_early, warns_early[:200])
+    check("selftest.early_end_blocked",
+          d_early.get("ok") is False and "首手就分出胜负" in errs_early,
+          (d_early.get("ok"), errs_early[:240]))
+    check("selftest.early_end_not_double_reported",
+          "分出胜负" not in warns_early, warns_early[:200])
+    check("selftest.early_end_gives_eval_rule_hint",
+          "eval_rule" in errs_early and "goal.when" in errs_early
+          and "过易或恒真" in errs_early, errs_early[:400])
+    # 文案必须棋种无关（通用校验，不针对某个棋种）
+    check("selftest.early_end_game_agnostic",
+          all(w not in errs_early for w in ("黑白棋", "五子棋", "象棋", "斗兽棋",
+                                            "翻转棋", "连珠")), errs_early[:400])
     # (6) validate 层：开局即终局 → run_validation 返回 ok=False + 明确文案
     import asyncio
     from agent.workspace import Build
@@ -501,7 +512,7 @@ def t_fast_path_gate():
           (msg_ok[:120], published2))
     check("fast_gate.normal_fast_replace_fast_enough", dt < 8.0, f"{dt:.2f}s")
 
-    # (3) fast 通道 + 首手即终局 → 发布但带「第 1 手就分出胜负」告警（只 warning）
+    # (3) fast 通道 + 首手即终局 → 硬错误拦下不发布（ENG-P0-026 前只是 warning）
     tiny = {
         "_schema": "v4", "meta": {"name": "tiny-two", "version": "4.0.0"},
         "board": {"size": [3, 3]}, "defs": {},
@@ -534,10 +545,17 @@ def t_fast_path_gate():
         msg_t = asyncio.run(ar3._finish(ctx_t, None))
     finally:
         rt.AgentRuntime._publish = orig_pub
-    check("fast_gate.early_end_warning_surfaces",
-          msg_t.startswith("OK 已发布（快速通道") and "分出胜负" in msg_t
-          and any("分出胜负" in w for w in (ar3.validation.get("warnings") or [])),
-          (msg_t[:200], ar3.validation.get("warnings")))
+    check("fast_gate.early_end_blocked",
+          msg_t.startswith("FAILED") and "首手就分出胜负" in msg_t
+          and ctx_t.finished is False and published3 == []
+          and ar3.validation.get("ok") is False,
+          (msg_t[:200], published3))
+    # 可观测性（ENG-P0-026）：fast 通道被拦时也留下 validations 摘要
+    check("fast_gate.early_end_recorded_in_validations",
+          any(v.get("tool") == "finish" and v.get("ok") is False
+              and any("首手就分出胜负" in e for e in (v.get("errors") or []))
+              for v in (ar3.validations or [])),
+          ar3.validations)
 
 
 # ── 落点软警告：place 棋子没写 place_targets（ENG-P0-017）───────────────
@@ -844,11 +862,202 @@ def t_place_moves_gate():
           (dx.get("ok"), dx.get("errors"), dx.get("warnings")))
 
 
+# ── eval_rule：Agent 只读求值工具（ENG-P0-026）────────────────────────────
+def t_eval_rule_tool():
+    """eval_rule 工具：在开局/活局局面上编译求值任意表达式（直击 LIVE-007 C2 失败模式）。"""
+    import asyncio
+    from agent.workspace import Build
+    from agent.tools import ToolContext, dispatch
+
+    root = _mk_selftest_root(gomoku_game())
+    b = Build("v4g-eval-rule", root)
+    ctx = ToolContext(b, "xiangqi")
+
+    def call(args: dict):
+        txt = asyncio.run(dispatch(ctx, "eval_rule", args))
+        try:
+            return json.loads(txt)
+        except Exception:
+            return {"raw": txt}
+
+    # (1) 五子棋空盘落点数：len(filter(region("board"), piece_at(it)==null)) == 225
+    r = call({"expr": {"len": {"filter": [
+        {"region": "board"}, {"==": [{"piece_at": {"var": "it"}}, None]}]}}})
+    check("eval_rule.empty_cells_len",
+          r.get("ok") is True and r.get("value") == 225 and r.get("scope") == "opening", r)
+    # (2) 不存在的变量 → ok=false + error + suggestion(hint)
+    r2 = call({"expr": {"var": "no_such_var"}})
+    check("eval_rule.unknown_var_error",
+          r2.get("ok") is False and "E_REF_UNRESOLVED" in str(r2.get("error"))
+          and bool(r2.get("hint")), r2)
+    # (3) 不存在的算子/def → E_PRIMITIVE_UNKNOWN + hint（含相近名字建议）
+    r3 = call({"expr": {"no_such_op": {}}})
+    check("eval_rule.unknown_op_error",
+          r3.get("ok") is False and "E_PRIMITIVE_UNKNOWN" in str(r3.get("error"))
+          and bool(r3.get("hint")), r3)
+    # (4) bindings 覆盖/补充根作用域变量
+    r4 = call({"expr": {"+": [{"var": "a"}, {"var": "b"}]},
+               "bindings": {"a": 2, "b": 3}})
+    check("eval_rule.bindings", r4.get("ok") is True and r4.get("value") == 5, r4)
+    # (5) simulate：落子后求值（纯读，不改局面）
+    r5 = call({"expr": {"simulate": [
+        {"type": "place", "to": [0, 0], "side": "red"},
+        {"==": [{"piece_at": {"pos": [0, 0]}}, None]}]}})
+    check("eval_rule.simulate_expr", r5.get("ok") is True and r5.get("value") is False, r5)
+    # (6) 缺 expr → ok=false
+    r6 = call({})
+    check("eval_rule.missing_expr",
+          r6.get("ok") is False and "expr" in str(r6.get("error")), r6)
+    # (7) 只读：不动写计数 / 编译门禁 / 文件
+    before = (root / "games/xiangqi/game.json").read_text(encoding="utf-8")
+    call({"expr": {"var": "nope"}})
+    check("eval_rule.read_only",
+          ctx.writes == 0 and ctx.rules_modified is False
+          and (root / "games/xiangqi/game.json").read_text(encoding="utf-8") == before,
+          (ctx.writes, ctx.rules_modified))
+
+    # (8) 黑白棋夹具：合法落点 4（用 eval_rule 直接查 def 返回值）
+    root2 = _mk_selftest_root(othello_game())
+    b2 = Build("v4g-eval-rule-oth", root2)
+    ctx2 = ToolContext(b2, "xiangqi")
+
+    def call2(args: dict):
+        txt = asyncio.run(dispatch(ctx2, "eval_rule", args))
+        try:
+            return json.loads(txt)
+        except Exception:
+            return {"raw": txt}
+
+    ro = call2({"expr": {"legal_place": {"side": "red"}}})
+    check("eval_rule.othello_legal4",
+          ro.get("ok") is True and sorted(map(tuple, ro.get("value") or []))
+          == [(2, 4), (3, 5), (4, 2), (5, 3)], ro)
+
+    # (9) 复现 LIVE-007 C2 根因：翻转谓词写成「ray 含起点 + 同方判据」→ 恒空 []
+    gp = root2 / "games/xiangqi/game.json"
+    gdata = json.loads(gp.read_text(encoding="utf-8"))
+    gdata["defs"]["buggy_legal"] = {
+        "params": ["s"],
+        "doc": "C2 错误写法复现：ray 含起点 → take_while 第一项就是空格 → 恒空",
+        "body": {"filter": [{"region": "board"}, {"let": {"bind": {
+            "run": {"take_while": [
+                {"ray": [{"var": "it"}, [1, 0], 8, True]},
+                {"let": {"bind": {"p": {"piece_at": {"var": "it"}}},
+                         "in": {"if": [{"var": "p"},
+                                       {"==": [{"var": "p.side"}, {"var": "s"}]}, False]}}}]},
+            "end": {"index": [{"var": "run"}, {"len": {"var": "run"}}]},
+        }, "in": {"and": [{">=": [{"len": {"var": "run"}}, 1]},
+                           {"!=": [{"var": "end"}, None]}]}}}]},
+    }
+    gp.write_text(json.dumps(gdata, ensure_ascii=False, indent=2), encoding="utf-8")
+    rb = call2({"expr": {"len": {"buggy_legal": {"s": "red"}}}})
+    rb2 = call2({"expr": {"buggy_legal": {"s": "red"}}})
+    check("eval_rule.reproduces_empty_legal_predicate",
+          rb.get("ok") is True and rb.get("value") == 0
+          and rb2.get("ok") is True and rb2.get("value") == [], (rb, rb2))
+
+
+# ── 工具摩擦点：place_targets 分区 + 含点 def 名的 patch 路径（ENG-P0-026）──
+def t_rules_section_and_dotted_paths():
+    import asyncio
+    from agent.workspace import Build
+    from agent.tools import ToolContext, dispatch, _rule_path_parts
+
+    # (1) get_rules_section 认 place_targets 分区（顶层存在时直接读出）
+    g_top = othello_game()
+    g_top["place_targets"] = g_top["pieces"]["disc"].pop("place_targets")
+    root = _mk_selftest_root(g_top)
+    b = Build("v4g-sections", root)
+    ctx = ToolContext(b, "xiangqi")
+    r1 = asyncio.run(dispatch(ctx, "get_rules_section", {"section": "place_targets"}))
+    check("section.place_targets_top_readable",
+          r1.startswith("分区 place_targets") and "legal_place" in r1, r1[:160])
+
+    # (2) 顶层没有 place_targets（只有棋子级）→ 不再报「未知语义分区」，
+    #     而是指到 pieces.<type>.place_targets
+    g_pc = othello_game()
+    root2 = _mk_selftest_root(g_pc)
+    b2 = Build("v4g-sections-2", root2)
+    ctx2 = ToolContext(b2, "xiangqi")
+    r2 = asyncio.run(dispatch(ctx2, "get_rules_section", {"section": "place_targets"}))
+    check("section.place_targets_piece_level_hint",
+          "未知语义分区" not in r2 and "pieces.disc.place_targets" in r2
+          and "没有顶层 'place_targets'" in r2, r2[:240])
+
+    # (3) patch_rules 能定位含点的 def 名：defs.beast.den_of → 键 "beast.den_of"
+    g_dot = othello_game()
+    g_dot["defs"]["beast"] = {"params": [], "doc": "干扰项（同名前缀）", "body": 1}
+    g_dot["defs"]["beast.den_of"] = {"params": [], "doc": "含点键", "body": [[0, 0]]}
+    root3 = _mk_selftest_root(g_dot)
+    b3 = Build("v4g-sections-3", root3)
+    ctx3 = ToolContext(b3, "xiangqi")
+    r3 = asyncio.run(dispatch(ctx3, "patch_rules", {
+        "path": "defs.beast.den_of", "value": {"params": [], "doc": "改过", "body": [[1, 1]]}}))
+    data3 = json.loads((root3 / "games/xiangqi/game.json").read_text(encoding="utf-8"))
+    check("patch.dotted_def_longest_prefix",
+          r3.startswith("OK") and data3["defs"]["beast.den_of"]["body"] == [[1, 1]]
+          and data3["defs"]["beast"]["body"] == 1,
+          (r3[:80], data3["defs"].get("beast.den_of")))
+
+    # (4) 嵌套路径：defs.beast.den_of.body → 先吃最长键 beast.den_of 再进其 body
+    r4 = asyncio.run(dispatch(ctx3, "patch_rules", {
+        "path": "defs.beast.den_of.body", "value": [[2, 2]]}))
+    data4 = json.loads((root3 / "games/xiangqi/game.json").read_text(encoding="utf-8"))
+    check("patch.dotted_def_nested",
+          r4.startswith("OK") and data4["defs"]["beast.den_of"]["body"] == [[2, 2]],
+          (r4[:80], data4["defs"].get("beast.den_of")))
+
+    # (5) 引号段写法：defs."beast.den_of".doc
+    r5 = asyncio.run(dispatch(ctx3, "patch_rules", {
+        "path": 'defs."beast.den_of".doc', "value": "引号段改过"}))
+    data5 = json.loads((root3 / "games/xiangqi/game.json").read_text(encoding="utf-8"))
+    check("patch.quoted_segment",
+          r5.startswith("OK") and data5["defs"]["beast.den_of"]["doc"] == "引号段改过",
+          (r5[:80], data5["defs"].get("beast.den_of")))
+
+    # (6) 数组下标 + 普通嵌套路径回归（旧行为不变）
+    r6 = asyncio.run(dispatch(ctx3, "patch_rules", {
+        "path": "goal.win.0.priority", "value": 7}))
+    data6 = json.loads((root3 / "games/xiangqi/game.json").read_text(encoding="utf-8"))
+    r7 = asyncio.run(dispatch(ctx3, "patch_rules", {
+        "path": "pieces.disc.place_targets", "value": {"list": []}}))
+    data7 = json.loads((root3 / "games/xiangqi/game.json").read_text(encoding="utf-8"))
+    check("patch.legacy_array_and_piece_paths",
+          r6.startswith("OK") and data6["goal"]["win"][0]["priority"] == 7
+          and r7.startswith("OK") and data7["pieces"]["disc"]["place_targets"] == {"list": []},
+          (r6[:60], r7[:60]))
+
+    # (7) 首段非法 / 空段仍报错
+    r8 = asyncio.run(dispatch(ctx3, "patch_rules", {"path": "defs2.x", "value": 1}))
+    r9 = asyncio.run(dispatch(ctx3, "patch_rules", {"path": "defs..x", "value": 1}))
+    r10 = asyncio.run(dispatch(ctx3, "patch_rules", {"path": "defs.", "value": 1}))
+    check("patch.bad_section_and_empty_segment",
+          r8.startswith("ERROR") and "首段必须是语义分区" in r8
+          and r9.startswith("ERROR") and "空段" in r9
+          and r10.startswith("ERROR") and "空段" in r10,
+          (r8[:80], r9[:80], r10[:80]))
+
+    # (8) 纯函数 _rule_path_parts 直测：最长前缀 / 引号 / 数组
+    data = {"defs": {"a.b": {"body": 1}, "a": {"b": 2}},
+            "goal": {"win": [{"id": "w"}]}}
+    p1, e1 = _rule_path_parts(data, "defs.a.b")
+    p2, e2 = _rule_path_parts(data, "defs.a")
+    p3, e3 = _rule_path_parts(data, 'defs."a.b".body')
+    p4, e4 = _rule_path_parts(data, "goal.win.0.id")
+    check("path_parts.longest_prefix_and_quotes",
+          e1 is None and p1 == ["defs", "a.b"]
+          and e2 is None and p2 == ["defs", "a"]
+          and e3 is None and p3 == ["defs", "a.b", "body"]
+          and e4 is None and p4 == ["goal", "win", "0", "id"],
+          (p1, p2, p3, p4, e1, e2, e3, e4))
+
+
 def main() -> int:
     for fn in (t_gomoku, t_othello, t_doubeast, t_engine_generic,
                t_validation_gates, t_fast_path_gate, t_place_target_warning,
                t_place_collinear_warning, t_semantic_errors_explicit,
-               t_place_moves_gate):
+               t_place_moves_gate, t_eval_rule_tool,
+               t_rules_section_and_dotted_paths):
         try:
             fn()
         except Exception as e:

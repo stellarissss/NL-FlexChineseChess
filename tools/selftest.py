@@ -12,6 +12,9 @@
     · 随机对局中连续非法动作、结构/坐标错误、轮到无人能走且 ai_action 不代走。
     · 落子类棋子（place: true）又写了非空 moves：同一枚棋子同时产出 place 与
       move 两种动作（提示点翻倍、move 不触发 on_place 效果）—— 见 place_moves_errors。
+    · 开局/首手就分出胜负（随机对局 applied<=1 且 state=ended 且有 winner）：
+      goal.when 过易或恒真（典型：合法点谓词恒空 + 子数比较、判终局 def 写反）——
+      ENG-P0-026（QA-LIVE-007 C2/C2b 黑白棋首手即终局却过校验）。
   警告（放行）
     · 同一局面两次查询结果不同（活随机）：允许，但要求前端重同步 + apply 只按
       静态规则校验；建议 manifest 声明 capabilities.randomness="live"。
@@ -1021,10 +1024,24 @@ def main() -> int:
     if plies > 0 and not errors:
         gs = state.get("game_status") or {}
         if gs.get("state") == "ended" and applied <= 1 and gs.get("winner"):
-            warnings.append(
-                f"对局第 {max(applied, 1)} 手就分出胜负（winner={gs.get('winner')!r}, "
-                f"win_condition={gs.get('win_condition')!r}）：请确认胜负条件没有在开局/首手就"
-                "过度容易成立（例如判终局谓词恒真），开局必须是 playing。")
+            # ENG-P0-026（QA-LIVE-007 C2/C2b）：原为 warning 被放行，两份坏交付
+            # （合法点谓词恒空 + goal 里「双方都无合法点 + 子多者胜」→ 首手即终局）
+            # 因此过了 validate。这里升为硬错误，且不再重复记 warning。
+            errors.append(
+                f"开局/首手就分出胜负（第 {max(applied, 1)} 手，"
+                f"winner={gs.get('winner')!r}, win_condition={gs.get('win_condition')!r}）："
+                "正常对局开局与首手后都应是 playing。开局后立刻判胜通常说明 goal.when "
+                "过易或恒真。典型原因："
+                "① goal.when 用「合法点/可行动作」谓词判终局，而该谓词恒返回空"
+                "（两侧都「没有合法点」→ 判终局立刻成立），再配上子数/棋子数比较就首手判胜；"
+                "②「判终局」的 def 写反了（开局就返回 true）；"
+                "③ goal.when 本身恒真或条件过松。"
+                "请核对 goal.when 与它引用的 defs，并先自查这些 def 在开局/首手的返回值："
+                "用 eval_rule 工具直接求值，例如 "
+                "{\"expr\": {\"<你的合法点 def 名>\": {\"s\": \"red\"}}} 看是否为空列表、"
+                "{\"expr\": {\"len\": {\"<你的合法点 def 名>\": {\"s\": \"red\"}}}} 看数量是否 > 0，"
+                "再逐个求值 goal.when 的子条件确认开局时全为 false。"
+                "不要用「把落点放宽到全盘空格」之类改法绕过本错误——那只掩盖症状，规则仍然是错的。")
 
     if caps["realtime"] and tick_calls and not tick_changes:
         warnings.append(

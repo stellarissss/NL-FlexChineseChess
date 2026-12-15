@@ -51,8 +51,9 @@ MAX_WORKERS = 4
 
 # v3：get_rules_section / list_primitives 为纯读工具，可并发；
 # compile_rules 会写 ctx.last_compile_ok（门禁态），保持串行，不并入此集合。
+# eval_rule 只读（读 game.json + 内存求值，不改任何文件/门禁态），可并发。
 READ_ONLY_TOOLS = {"list_files", "read_file", "grep", "get_state",
-                   "get_rules_section", "list_primitives"}
+                   "get_rules_section", "list_primitives", "eval_rule"}
 
 RESULT_FILE = paths.RUNTIME_DIR / "last_job.json"
 # last_job.json 里滚动保留最近 N 个 job 的留痕（tools / last_tool_error / state /
@@ -149,6 +150,11 @@ class AgentRuntime:
         # 这样事后只看 last_job.json 就能复盘（原先进程内 events 只留尾部、重启即丢）。
         self.tool_log: List[Dict[str, Any]] = []
         self.last_tool_error: str = ""
+        # ENG-P0-026（QA-LIVE-007 P2 可观测性）：每次 validate / compile 的摘要
+        # {ts, tool, ok, errors[≤3 截断], warnings[≤2]}，只留最近 VALIDATIONS_KEEP 条。
+        # 事后只看 last_job.json 就能确认「哪条硬错误拦住了 Agent」（如
+        # place_moves_errors 是否命中、开局无动作/首手终局是否触发）。
+        self.validations: List[Dict[str, Any]] = []
         # D2/D3：本次发布的客观变更清单（按 id 的 type/name 等字段变化 + 规则配置）。
         # 只用于告警与展示，绝不参与回滚/中断判定。
         self.objective_diff: List[Dict[str, Any]] = []
@@ -211,17 +217,51 @@ class AgentRuntime:
         except Exception:
             pass
 
+    # ── validate / compile 摘要留痕（ENG-P0-026 P2 可观测性）──
+    VALIDATIONS_KEEP = 8          # 只保留最近 N 条
+    VALIDATION_TEXT_MAX = 300     # 单条错误/告警截断长度（别塞全文）
+
+    def _note_validation(self, tool: str, ok: bool, errors: Any = None,
+                         warnings: Any = None) -> None:
+        """记录一次 validate/compile 的简短摘要：{ts, tool, ok, errors[≤3], warnings[≤2]}。
+
+        纯留痕，不参与任何判定；旧字段（tools/last_tool_error/validation）保持不变。
+        """
+        def _brief(items: Any, limit: int) -> List[str]:
+            if items is None:
+                return []
+            if isinstance(items, (str, bytes)):
+                items = [items]
+            elif not isinstance(items, (list, tuple)):
+                items = [items]
+            out: List[str] = []
+            for x in list(items)[:limit]:
+                s = str(x)
+                out.append(s[:self.VALIDATION_TEXT_MAX]
+                           + ("…" if len(s) > self.VALIDATION_TEXT_MAX else ""))
+            return out
+        try:
+            rec = {"ts": round(time.time(), 3), "tool": str(tool), "ok": bool(ok),
+                   "errors": _brief(errors, 3), "warnings": _brief(warnings, 2)}
+            self.validations.append(rec)
+            if len(self.validations) > self.VALIDATIONS_KEEP:
+                self.validations = self.validations[-self.VALIDATIONS_KEEP:]
+        except Exception:
+            pass
+
     # ── 结果持久化：代码改动会冷启动进程，内存里的 job 状态会丢 ──
     @staticmethod
     def _job_brief(d: Dict[str, Any]) -> Dict[str, Any]:
         """把一份 job 数据压成留痕摘要（滚动历史里每项只保留这些字段）。"""
         tools = d.get("tools")
+        vals = d.get("validations")
         return {
             "job_id": d.get("job_id"),
             "state": d.get("state"),
             "summary": str(d.get("summary") or "")[:400],
             "last_tool_error": str(d.get("last_tool_error") or "")[:400],
             "tools": list(tools)[-200:] if isinstance(tools, list) else [],
+            "validations": list(vals)[-8:] if isinstance(vals, list) else [],
             "ts": float(d.get("finished_at") or d.get("started_at") or 0) or time.time(),
         }
 
@@ -237,6 +277,7 @@ class AgentRuntime:
                 "started_at": self.started_at,
                 "tools": self.tool_log[-200:],
                 "last_tool_error": self.last_tool_error,
+                "validations": self.validations[-self.VALIDATIONS_KEEP:],
                 "finished_at": self.finished_at,
                 "events": self.events[-120:],
                 "validation": self.validation or {},
@@ -296,6 +337,7 @@ class AgentRuntime:
         self.objective_diff = []
         self.tool_log = []
         self.last_tool_error = ""
+        self.validations = []
         self.steps = 0
         self.started_at = time.time()
         self.finished_at = 0.0
@@ -483,6 +525,11 @@ class AgentRuntime:
             self.emit("check", "校验并发布")
         r = await dispatch(ctx, name, call.get("args") or {})
         self._note_tool(name, call.get("args") or {}, r)
+        if name == "compile_rules":
+            ok_c = bool(getattr(ctx, "last_compile_ok", False))
+            self._note_validation("compile_rules", ok_c,
+                                  None if ok_c else [getattr(ctx, "last_compile_detail", "") or r],
+                                  None)
         if name in ("validate", "finish"):
             ok = not r.startswith("FAILED") and not r.startswith("ERROR")
             self.emit("check", "校验通过" if ok else "校验未通过", r[:400])
@@ -546,6 +593,12 @@ class AgentRuntime:
                 for c in calls:
                     r = await dispatch(ctx, c["name"], c.get("args") or {})
                     self._note_tool(c["name"], c.get("args") or {}, r, who=str(wid))
+                    if c["name"] == "compile_rules":
+                        ok_c = bool(getattr(ctx, "last_compile_ok", False))
+                        self._note_validation(
+                            "worker:compile_rules", ok_c,
+                            None if ok_c else [getattr(ctx, "last_compile_detail", "") or r],
+                            None)
                     messages.append({"role": "tool", "tool_call_id": c["id"], "content": r})
                     if ctx.reported:
                         break
@@ -574,6 +627,8 @@ class AgentRuntime:
     async def _validate(self, build: Build, game_id: str) -> Dict[str, Any]:
         res = await run_validation(build, game_id, deep=True, deadline=self.deadline)
         self.validation = res
+        self._note_validation("validate", bool((res or {}).get("ok")),
+                              (res or {}).get("errors"), (res or {}).get("warnings"))
         return res
 
     async def _finish(self, ctx: ToolContext, session) -> str:
@@ -623,6 +678,7 @@ class AgentRuntime:
                    "stats": eng.get("stats") or {}, "ms": 0,
                    "fast_rule_check": True}
             self.validation = res
+            self._note_validation("finish", eng_ok, eng_errs, eng_warns)
         else:
             res = await self._validate(self.build, self.game_id)
         if not res.get("ok"):

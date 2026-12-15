@@ -34,8 +34,12 @@ WRITE_DENIED_PREFIXES = ("main.py", "run.py", "core/", "agent/")
 # game.json 顶层语义分区（手册 §5.2 / §17.3，Agent 按"玩家动词"定位的唯一入口）
 # v4：顶层分区多了一个 defs（开放原语定义），没有 mechanisms（旧机制枚举已废弃：
 # 同类能力用 defs + effects + goal 表达式写出来）。
+# ENG-P0-026：补上 place_targets（v4 顶层可选落点限制分区，解析器 TOP_OPTIONAL
+# 里本来就有它；C1b 实案：Agent 传 section="place_targets" 被当成未知分区）。
+# 其余 v4 顶层可读分区（setup/turn/goal/effects/ai/meta/pieces/defs/board）
+# 已在下表内，与 core.lang.compile 的 TOP_REQUIRED/TOP_OPTIONAL 对齐。
 RULE_SECTIONS = ("board", "defs", "pieces", "setup", "turn", "goal",
-                 "effects", "ai", "meta")
+                 "effects", "ai", "meta", "place_targets", "description")
 # list_primitives 的过滤域（v4：只有内核算子 + 当前 defs 两族）
 PRIMITIVE_DOMAINS = ("kernel", "defs")
 _DOMAIN_ALIASES = {"op": "kernel", "ops": "kernel", "k": "kernel",
@@ -262,12 +266,12 @@ TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_rules_section",
-            "description": "只读 game.json 的一个顶层语义分区（board/defs/pieces/setup/turn/goal/effects/ai/meta），返回该分区的 JSON 文本。定位玩法概念第一步：玩家动词→分区，一次读对、零绕路。省略 section 则返回全部顶层键与各分区摘要。",
+            "description": "只读 game.json 的一个顶层语义分区（board/defs/pieces/setup/turn/goal/effects/ai/meta/place_targets/description），返回该分区的 JSON 文本。定位玩法概念第一步：玩家动词→分区，一次读对、零绕路。省略 section 则返回全部顶层键与各分区摘要。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "section": {"type": "string",
-                                "description": "顶层分区名：board|defs|pieces|setup|turn|goal|effects|ai|meta"},
+                                "description": "顶层分区名：board|defs|pieces|setup|turn|goal|effects|ai|meta|place_targets|description"},
                 },
             },
         },
@@ -293,6 +297,22 @@ TOOLS: List[Dict[str, Any]] = [
             "name": "compile_rules",
             "description": "立即编译当前 game.json（结构 → 表达式/defs → 引用 → 语义全量校验）。成功返回结构化摘要；失败逐条返回 path+constraint+suggestion，按建议修正后重编。本轮改过 game.json 必须编译成功才能 finish。",
             "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "eval_rule",
+            "description": "在一个局面上编译并求值任意表达式（只读、不改文件、不发布），用来核对 defs/谓词/判胜条件的真实返回值，别靠猜。典型用法：查 def 返回值 {\"expr\": {\"<def名>\": {\"s\": \"red\"}}}；查数量 {\"expr\": {\"len\": {\"<def名>\": {\"s\": \"red\"}}}}；查谓词真假 {\"expr\": {\"<def名>\": {\"pos\": [2, 2], \"s\": \"red\"}}}；模拟动作后求值 {\"expr\": {\"simulate\": [...]}}。scope=opening（默认，开局）或 live（当前活局）；bindings 可覆盖作用域变量（如 s/side/pos/dir）。返回 {ok, value} 或 {ok:false, error, hint}。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "expr": {"description": "要编译求值的表达式 JSON（与 game.json 里写的表达式同语法），如 {\"len\": {\"var\": \"pieces\"}} 或 {\"rev.legal_positions\": {\"s\": \"red\"}}"},
+                    "bindings": {"type": "object", "description": "可选。覆盖/补充根作用域变量（dict），如 {\"s\": \"red\"}、{\"pos\": [2, 2], \"dir\": [1, 0]}、{\"side\": \"black\"}"},
+                    "scope": {"type": "string", "enum": ["opening", "live"], "description": "opening=开局局面（默认）；live=当前活局"},
+                },
+                "required": ["expr"],
+            },
         },
     },
     {
@@ -505,6 +525,94 @@ def is_fast_path(ctx: "ToolContext") -> bool:
 
 def _clip(s: str, n: int = MAX_TOOL_CHARS) -> str:
     return s if len(s) <= n else s[:n] + f"\n…（已截断，共 {len(s)} 字符）"
+
+
+def _rule_path_parts(data: Dict[str, Any], dot_path: str):
+    """把点分路径解析成 JSON Pointer 段列表；返回 (parts, error_str)。
+
+    ENG-P0-026（QA-LIVE-007 C3b 实案）：defs 的键常含点（`beast.den_of`、
+    `rev.legal_positions`），旧实现 naive `split(".")` 把 `defs.beast.den_of`
+    拆成 defs→beast→den_of，在 defs 里找不到 `beast` 直接报 'Path not found'。
+    口径：
+      · 首段固定是顶层分区（RULE_SECTIONS）或 `_schema`；
+      · 其余在分区内逐层下沉：当前容器是 dict 时按「键名最长前缀匹配」
+        （键名整体等于剩余串，或剩余串以 `键名.` 开头）消费一段；键名本身
+        含多少个点都不丢；
+      · 当前容器是 list 时吃一个数字下标；
+      · 键不存在时退回取首段（保留旧行为：add 会新建该字段）；
+      · 也支持引号段：`defs."a.b".body`（含点/空格的键名可用引号显式圈出来）。
+    """
+    head = dot_path.split(".", 1)
+    first = head[0]
+    if first not in RULE_SECTIONS and first != "_schema":
+        return None, (f"ERROR: path 首段必须是语义分区（{'|'.join(RULE_SECTIONS)}|_schema），"
+                      f"收到 '{first}'。禁止在 game.json 顶层自造字段。")
+    if dot_path.endswith("."):
+        return None, f"ERROR: path 含空段（连续的点）: {dot_path}"
+    parts = [first]
+    if len(head) == 1:
+        return parts, None
+    rest = head[1]
+    cur: Any = data.get(first)
+    while rest != "":
+        if rest.startswith("."):
+            return None, f"ERROR: path 含空段（连续的点）: {dot_path}"
+        # 引号段：defs."a.b" / defs."a.b".body
+        if rest[0] in ('"', "'"):
+            q = rest[0]
+            end = rest.find(q, 1)
+            if end < 0:
+                return None, f"ERROR: path 引号未闭合: {dot_path}"
+            tok = rest[1:end]
+            if tok == "":
+                return None, f"ERROR: path 含空段: {dot_path}"
+            parts.append(tok)
+            rest = rest[end + 1:]
+            if rest.startswith("."):
+                rest = rest[1:]
+            elif rest != "":
+                return None, f"ERROR: path 引号段后有多余字符: {dot_path}"
+            cur = cur.get(tok) if isinstance(cur, dict) else None
+            continue
+        if isinstance(cur, list):
+            tok, sep, tail = rest.partition(".")
+            if not tok.isdigit():
+                return None, (f"ERROR: path 在数组处 '{tok}' 不是下标（应为数字）: {dot_path}")
+            parts.append(tok)
+            idx = int(tok)
+            cur = cur[idx] if 0 <= idx < len(cur) else None
+            rest = tail if sep else ""
+            continue
+        if isinstance(cur, dict):
+            # 最长前缀匹配 keys：吃下「键名整体」或「键名 + '.'」的最长键
+            cand = None
+            for k in cur.keys():
+                ks = str(k)
+                if rest == ks or rest.startswith(ks + "."):
+                    if cand is None or len(ks) > len(cand):
+                        cand = ks
+            if cand is None:
+                tok, sep, tail = rest.partition(".")
+                if tok == "":
+                    return None, f"ERROR: path 含空段（连续的点）: {dot_path}"
+                parts.append(tok)
+                cur = None
+                rest = tail if sep else ""
+                continue
+            parts.append(cand)
+            rest = rest[len(cand):]
+            if rest.startswith("."):
+                rest = rest[1:]
+            cur = cur.get(cand)
+            continue
+        # 当前层是 None / 标量：剩余按字面分段，交给 apply_patch 判失败
+        tok, sep, tail = rest.partition(".")
+        if tok == "":
+            return None, f"ERROR: path 含空段（连续的点）: {dot_path}"
+        parts.append(tok)
+        rest = tail if sep else ""
+        cur = None
+    return parts, None
 
 
 def _track_rules_write(ctx: "ToolContext", rel: str):
@@ -801,6 +909,25 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
                     "|".join(RULE_SECTIONS) +
                     "。（_schema 不是玩法分区，compile_rules 会校验它）")
         if section not in data:
+            if section == "place_targets":
+                # 顶层 place_targets 可选（v4 常见写法是棋子级 pieces.<type>.place_targets）；
+                # 给 Agent 指到真实落点，而不是一句「没有该分区」（QA-LIVE-007 建议 4）。
+                per = []
+                pieces = data.get("pieces") if isinstance(data.get("pieces"), dict) else {}
+                for pt, pe in pieces.items():
+                    if isinstance(pe, dict) and pe.get("place_targets") is not None:
+                        per.append(f"pieces.{pt}.place_targets")
+                msg = ("ERROR: game.json 中没有顶层 'place_targets' 分区"
+                       "（顶层 place_targets 是可选的；落点限制常写在棋子级 "
+                       "pieces.<type>.place_targets）。")
+                if per:
+                    msg += ("当前棋子级落点限制：" + ", ".join(per)
+                            + "。用 patch_rules(path=\"pieces.<type>.place_targets\", value=…) "
+                              "修改，或 get_rules_section(section=\"pieces\") 看整段。")
+                else:
+                    msg += ("当前没有任何棋子写 place_targets；要约束落点请写 "
+                            "pieces.<type>.place_targets 或顶层 place_targets。")
+                return msg
             return f"ERROR: game.json 中没有 '{section}' 分区。当前顶层键：" + ", ".join(data.keys())
         return (f"分区 {section}（games/{ctx.game_id}/game.json，只读）：\n" +
                 json.dumps(data[section], ensure_ascii=False, indent=2))
@@ -812,16 +939,12 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         dot_path = (args.get("path") or "").strip()
         if not dot_path:
             return "ERROR: path 不能为空"
-        parts = dot_path.split(".")
-        if parts[0] not in RULE_SECTIONS and parts[0] != "_schema":
+        first = dot_path.split(".", 1)[0]
+        if first not in RULE_SECTIONS and first != "_schema":
             return (f"ERROR: path 首段必须是语义分区（{'|'.join(RULE_SECTIONS)}|_schema），"
-                    f"收到 '{parts[0]}'。禁止在 game.json 顶层自造字段。")
-        if any(p == "" for p in parts):
-            return f"ERROR: path 含空段（连续的点）: {dot_path}"
+                    f"收到 '{first}'。禁止在 game.json 顶层自造字段。")
         if "value" not in args:
             return "ERROR: 缺少 value（传 null 需显式写 value:null）"
-        # 点分路径 → RFC6902 JSON Pointer（转义 ~ /，数组下标原样保留）
-        pointer = "/" + "/".join(p.replace("~", "~0").replace("/", "~1") for p in parts)
         path = b.resolve(rel)
         if not path.exists():
             return f"ERROR: 找不到 {rel}，请先 write_file 建立 SSOT。"
@@ -831,6 +954,15 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
             data = json.loads(path.read_text(encoding="utf-8"))
         except Exception as e:
             return f"ERROR: game.json 不是合法 JSON: {e}"
+        if not isinstance(data, dict):
+            return "ERROR: game.json 顶层必须是对象"
+        # ENG-P0-026：按「容器 keys 最长前缀匹配」解析，含点的键名（defs 里的
+        # `beast.den_of` 等）不会被 naive split 拆散。失败沿用旧文案口径。
+        parts, perr = _rule_path_parts(data, dot_path)
+        if perr:
+            return perr
+        # 段列表 → RFC6902 JSON Pointer（转义 ~ /，数组下标原样保留）
+        pointer = "/" + "/".join(p.replace("~", "~0").replace("/", "~1") for p in parts)
         # V3-06：replace 成功 = 纯已有字段值替换（快速通道候选）；
         # 一旦回退到 add 就是新增字段/结构，永久取消本轮快速通道资格。
         used_add = False
@@ -841,7 +973,10 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
                 used_add = True
                 new_data = apply_patch(data, [{"op": "add", "path": pointer, "value": args["value"]}])
         except Exception as e:
-            return f"ERROR: patch 失败（path={dot_path}）: {e}"
+            hint = ""
+            if first == "defs" and '"' not in dot_path and "'" not in dot_path:
+                hint = '；若 def 名本身含点（如 defs."名字.带点"），请用引号段写法'
+            return f"ERROR: patch 失败（path={dot_path}）: {e}{hint}"
         b.write(rel, json.dumps(new_data, ensure_ascii=False, indent=2))
         ctx.writes += 1
         if used_add:
@@ -931,6 +1066,10 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
             lines.append("告警：" + _wtext)
         ctx.last_compile_detail = "\n".join(lines)
         return "\n".join(lines)
+
+    if name == "eval_rule":
+        # ENG-P0-026：只读求值工具（不改文件 / 不发布 / 不写笔记 / 无副作用）
+        return _eval_rule(ctx, args)
 
     if name == "list_primitives":
         # 查字典，先查后写，不猜名字：defs（本棋种的活范例）在前，内核算子（通用语言）在后
@@ -1149,6 +1288,191 @@ def _swap_engine_warning(ctx: "ToolContext", rel: str) -> str:
         "未硬拦（自由度契约），若确需改引擎，必须在 summary/report 里说明为何配置"
         "表达不了、新增了哪个分支。"
     )
+
+
+# ── eval_rule：Agent 只读自测（ENG-P0-026）────────────────────────────────
+# 2026-12 事故（QA-LIVE-007 C2/C2b）：Agent 写完 defs 无法在写完后立刻求值验证，
+# 只能靠猜；rev.flips 三处写错（ray 含起点 / take_while 谓词反向 / index 越界）
+# → rev.legal_positions 恒空 → goal.when 首手即成立，被拦后反而把 place_targets
+# 退化成「全盘空格」。本工具复用内核真实求值路径（core.lang.expr.compile_expr
+# + engine._make_runtime/_root），让 Agent 在写完后直接看 def 返回值。
+EVAL_RULE_TIMEOUT = 2.0          # 单次求值墙钟保护（防大计算卡住调用方）
+EVAL_RULE_BUDGET = 20000         # 内核 charge 预算（与超时互补）
+EVAL_RULE_MAX_CHARS = 2000       # 返回 JSON 截断上限
+
+
+def _eval_rule_json(payload: Dict[str, Any]) -> str:
+    text = json.dumps(payload, ensure_ascii=False, default=str)
+    if len(text) > EVAL_RULE_MAX_CHARS:
+        text = text[:EVAL_RULE_MAX_CHARS] + "…"
+    return text
+
+
+def _eval_rule(ctx: "ToolContext", args: Dict[str, Any]) -> str:
+    """在开局（scope=opening，默认）或活局（scope=live）局面上编译并求值一段表达式。
+
+    参数：
+      expr     任意 JSON 表达式（与 game.json 里 defs/规则同语法）
+      bindings 可选 dict：覆盖/补充根作用域变量（side/actor/pos/dir/s…）
+      scope    opening | live
+    返回：
+      成功 {"ok": true, "scope": …, "side": …, "value": …}
+      失败 {"ok": false, "error": "<文本>", "hint": "<怎么修>"}
+    只读：不写文件、不改 ctx 门禁态（writes/compile 状态都不动）、不发布、不写笔记。
+    """
+    import threading
+
+    if "expr" not in args:
+        return _eval_rule_json({
+            "ok": False, "error": "缺少 expr（要编译求值的表达式 JSON）",
+            "hint": '例如 {"expr": {"len": {"var": "pieces"}}} 或 '
+                    '{"expr": {"<你的 def 名>": {"s": "red"}}}',
+        })
+    expr = args.get("expr")
+    bind = args.get("bindings")
+    if bind is None:
+        bind = {}
+    if not isinstance(bind, dict):
+        return _eval_rule_json({
+            "ok": False, "error": "bindings 必须是对象（变量名 → 值）",
+            "hint": '例如 {"s": "red"} 或 {"pos": [2, 2], "dir": [1, 0]}',
+        })
+    scope = str(args.get("scope") or "opening").strip().lower()
+    if scope not in ("opening", "live"):
+        return _eval_rule_json({
+            "ok": False, "error": f"scope 只能是 opening 或 live，收到 {scope!r}",
+            "hint": '默认用 scope="opening"（开局局面）；查当前对局用 scope="live"',
+        })
+    b = ctx.build
+    rel = f"games/{ctx.game_id}/game.json"
+    path = b.resolve(rel)
+    if not path.exists():
+        return _eval_rule_json({
+            "ok": False, "error": f"找不到 {rel}",
+            "hint": "先用 write_file / patch_rules 建立 game.json",
+        })
+    try:
+        game = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        return _eval_rule_json({
+            "ok": False, "error": f"game.json 不是合法 JSON: {e}",
+            "hint": "先修好 JSON（compile_rules 会逐条报错）",
+        })
+    try:
+        from core.lang.engine import RulesEngine
+    except Exception as e:                        # 平台依赖缺口，如实暴露
+        return _eval_rule_json({
+            "ok": False, "error": f"无法加载内核引擎: {type(e).__name__}: {e}",
+            "hint": "这是平台依赖，不要改 core/；请上报",
+        })
+    try:
+        eng = RulesEngine({}, game=game, game_id=ctx.game_id)
+    except Exception as e:
+        return _eval_rule_json({
+            "ok": False,
+            "error": "game.json 编译失败，无法求值：" + str(e)[:600],
+            "hint": "先用 compile_rules() 看逐条 path+constraint+suggestion，修好后再求值",
+        })
+    if scope == "live":
+        st = _read_live_state(ctx)
+        if st is None:
+            return _eval_rule_json({
+                "ok": False,
+                "error": "读不到当前活局 state（无 live_state_hook 且无 board_state.json）",
+                "hint": '改用 scope="opening" 在开局局面上求值',
+            })
+        if isinstance(st, dict) and "__source" in st:
+            st = dict(st)
+            st.pop("__source", None)
+    else:
+        try:
+            st = eng.new_state()
+        except Exception as e:
+            return _eval_rule_json({
+                "ok": False, "error": f"new_state() 失败: {type(e).__name__}: {e}",
+                "hint": "先修好 setup / turn，让开局能构造出来",
+            })
+
+    # 编译：走内核同一条 compile_expr（mode=read：禁止状态写、禁止调会写状态的 def）
+    from core.lang.expr import ExprCtx, compile_expr
+    from core.lang.runtime import BudgetExceeded, LangError
+    errs: List[Any] = []
+    extra_names = tuple(str(k) for k in bind.keys())
+    try:
+        ec = ExprCtx(errs, eng.rules.defs, mode="read", locals_=extra_names)
+        node = compile_expr(expr, ec, "$eval")
+    except Exception as e:
+        return _eval_rule_json({
+            "ok": False, "error": f"表达式编译异常: {type(e).__name__}: {e}",
+            "hint": "表达式必须是合法 JSON 表达式（单键对象=调用；字面量/数组=自身）",
+        })
+    if errs:
+        e0 = errs[0] if isinstance(errs[0], dict) else {}
+        code = e0.get("code") or "E_EXPR"
+        where = e0.get("path") or "$eval"
+        cons = e0.get("constraint") or str(errs[0])
+        return _eval_rule_json({
+            "ok": False,
+            "error": f"[{code}] {where}: {cons}",
+            "hint": e0.get("suggestion") or "按错误提示修正表达式或 defs（先 list_primitives 查名字）",
+            "error_count": len(errs),
+        })
+
+    side = bind.get("side") if isinstance(bind.get("side"), str) else st.get("current_turn")
+    actor = bind.get("actor") if isinstance(bind.get("actor"), str) else side
+    box: Dict[str, Any] = {}
+
+    def _target():
+        try:
+            rt = eng._make_runtime(st, budget=EVAL_RULE_BUDGET)
+            env = eng._root(rt, st, side=side, actor=actor, bind=bind)
+            box["value"] = node(env)
+        except BaseException as e:               # noqa: BLE001 - 错误带回主线程
+            box["error"] = e
+
+    t = threading.Thread(target=_target, daemon=True)
+    t.start()
+    t.join(EVAL_RULE_TIMEOUT)
+    if t.is_alive():
+        return _eval_rule_json({
+            "ok": False,
+            "error": f"求值超过 {EVAL_RULE_TIMEOUT:g}s 被中止等待（表达式计算量过大）",
+            "hint": '先缩小范围：先求 {"len": …} 或只对单个 pos 求值，别对全量列表做嵌套扫描',
+        })
+    if "error" in box:
+        e = box["error"]
+        if isinstance(e, BudgetExceeded):
+            return _eval_rule_json({
+                "ok": False, "error": "求值预算耗尽（表达式计算量过大）",
+                "hint": '先缩小范围求值（如只算 {"len": …} 或单个 pos）',
+            })
+        if isinstance(e, LangError):
+            return _eval_rule_json({
+                "ok": False, "error": f"LangError: {e}",
+                "hint": "表达式结构合法但运行期语义/类型错误：列表要计数先写 {\"len\": …}，"
+                        "拼接用 concat/cat，数值比较只接数字/null/bool",
+            })
+        return _eval_rule_json({
+            "ok": False, "error": f"{type(e).__name__}: {e}",
+            "hint": "表达式运行期异常：检查 var 是否绑到预期值、算子实参类型是否匹配",
+        })
+
+    value = box.get("value")
+    try:
+        vtext = json.dumps(value, ensure_ascii=False, default=str)
+    except Exception:
+        vtext = repr(value)
+    payload: Dict[str, Any] = {"ok": True, "scope": scope, "side": side, "value": value}
+    text = json.dumps(payload, ensure_ascii=False, default=str)
+    if len(text) > EVAL_RULE_MAX_CHARS:
+        payload = {
+            "ok": True, "scope": scope, "side": side, "truncated": True,
+            "value_chars": len(vtext),
+            "value_preview": vtext[:max(200, EVAL_RULE_MAX_CHARS - 220)] + "…",
+            "hint": f"结果超过 {EVAL_RULE_MAX_CHARS} 字已截断；要个数请用 {{\"len\": …}}",
+        }
+        text = json.dumps(payload, ensure_ascii=False, default=str)
+    return text
 
 
 def _read_live_state(ctx: "ToolContext") -> Optional[Dict[str, Any]]:

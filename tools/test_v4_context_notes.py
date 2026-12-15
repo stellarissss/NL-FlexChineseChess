@@ -496,11 +496,102 @@ def t_budget_and_tool_log():
           and "E7" in str(d2.get("last_tool_error") or ""),
           (d2.get("job_id"), len(d2.get("tools") or [])))
 
+    # ENG-P0-026（P2 可观测性）：validations 摘要落盘（最多 8 条，每条 ≤3 error / ≤2 warning，
+    # 单条截断），且旧字段（tools/last_tool_error/validation）保持兼容。
+    ar3 = rt.AgentRuntime()
+    ar3.job_id = "1700000000099"
+    ar3.state = "done"
+    long_err = "落子类棋子 'disc' 同时声明了 place 与 moves：" + "x" * 800
+    ar3._note_validation("validate", False,
+                         [long_err, "e2", "e3", "e4"], ["w1", "w2", "w3"])
+    ar3._note_validation("compile_rules", True, [], [])
+    for i in range(10):
+        ar3._note_validation("validate", False, [f"err-{i}"], [])
+    ar3.persist()
+    d3 = rt.AgentRuntime.restore("1700000000099") or {}
+    vals = d3.get("validations") or []
+    rj3 = (d3.get("recent_jobs") or [{}])[0].get("validations") or []
+    check("validations.persisted_and_capped",
+          isinstance(vals, list) and len(vals) == ar3.VALIDATIONS_KEEP == 8
+          and [v.get("tool") for v in vals] == ["validate"] * 8
+          and vals[-1].get("errors") == ["err-9"],
+          vals[:2])
+    check("validations.recent_jobs_has_field",
+          isinstance(rj3, list) and len(rj3) == 8, rj3[:1])
+    # 截断口径：≤3 条 error / ≤2 条 warning，单条 ≤300 字
+    ar4 = rt.AgentRuntime()
+    ar4.job_id = "1700000000098"
+    ar4._note_validation("validate", False, [long_err, "e2", "e3", "e4"], ["w1", "w2", "w3"])
+    v0 = ar4.validations[0]
+    check("validations.truncation",
+          len(v0["errors"]) == 3 and len(v0["warnings"]) == 2
+          and all(len(e) <= ar4.VALIDATION_TEXT_MAX + 1 for e in v0["errors"])
+          and "同时声明了 place 与 moves" in v0["errors"][0]
+          and isinstance(v0.get("ts"), (int, float)),
+          v0)
+    # 旧字段兼容：字段集仍包含既有键
+    check("validations.backward_compat_fields",
+          {"job_id", "state", "summary", "tools", "last_tool_error",
+           "validation", "validations"} <= set(d3),
+          sorted(d3))
+
+
+def t_eval_rule_tool_path():
+    """eval_rule 在 runtime 工具分发链路里的最小路径（只读、不写文件、进工具留痕）。"""
+    import asyncio
+    import agent.runtime as rt
+    import agent.tools as tools_mod
+    from agent.workspace import Build
+    from agent.tools import ToolContext
+
+    check("eval_rule.in_read_only_tools", "eval_rule" in rt.READ_ONLY_TOOLS)
+
+    tmp = Path(tempfile.mkdtemp(prefix="eval-rule-"))
+    gdir = tmp / "games/xiangqi"
+    gdir.mkdir(parents=True)
+    (gdir / "game.json").write_text(
+        (ROOT / "games/xiangqi/game.json").read_text(encoding="utf-8"), encoding="utf-8")
+    b = Build("eval-rule-test", tmp)
+    ctx = ToolContext(b, "xiangqi")
+    before = (gdir / "game.json").read_text(encoding="utf-8")
+
+    async def _run():
+        r1 = await tools_mod.dispatch(ctx, "eval_rule", {
+            "expr": {"len": {"var": "pieces"}}})
+        r2 = await tools_mod.dispatch(ctx, "eval_rule", {
+            "expr": {"var": "missing_name_xyz"}})
+        return r1, r2
+
+    r1, r2 = asyncio.run(_run())
+    try:
+        j1 = json.loads(r1)
+    except Exception:
+        j1 = {"raw": r1}
+    check("eval_rule.tool_dispatch_ok",
+          j1.get("ok") is True and j1.get("value") == 32,
+          j1)
+    check("eval_rule.tool_dispatch_error_shape",
+          r2.startswith("{") and json.loads(r2).get("ok") is False
+          and "E_REF_UNRESOLVED" in str(json.loads(r2).get("error")),
+          r2[:200])
+    check("eval_rule.tool_read_only",
+          ctx.writes == 0 and ctx.rules_modified is False
+          and ctx.game_json_modified is False
+          and (gdir / "game.json").read_text(encoding="utf-8") == before,
+          (ctx.writes, ctx.rules_modified))
+    # 工具调用留痕：_note_tool 把 eval_rule 记入 tool_log（ok=True）
+    ar = rt.AgentRuntime()
+    ar._note_tool("eval_rule", {"expr": {"len": {"var": "pieces"}}}, r1)
+    check("eval_rule.tool_logged",
+          ar.tool_log and ar.tool_log[-1]["n"] == "eval_rule"
+          and ar.tool_log[-1]["ok"] is True, ar.tool_log[-1:])
+
 
 def main() -> int:
     for fn in (t_storage, t_render_and_inject, t_writer_task, t_schedule,
                t_lifecycle_restart, t_lifecycle_rollback, t_noop_finish,
-               t_budget_exhausted_no_publish, t_budget_and_tool_log):
+               t_budget_exhausted_no_publish, t_budget_and_tool_log,
+               t_eval_rule_tool_path):
         try:
             fn()
         except Exception as e:

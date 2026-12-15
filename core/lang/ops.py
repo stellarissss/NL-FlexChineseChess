@@ -634,8 +634,8 @@ def _o_neighbors(env, a):
 
 
 @_op("ray", ("pos", "dir", "max", "pass"),
-     doc="沿方向依次经过的格子：默认含首个被占格并随停；pass=true 时穿透棋子，"
-         "返回整条射线（只受边界与 max 限制；max 省略/负数=不限）",
+     doc="沿方向依次经过的格子（从 pos 的下一格起，不含 pos 本身）：默认含首个被占格并随停；"
+         "pass=true 时穿透棋子，返回整条射线（只受边界与 max 限制；max 省略/负数=不限）",
      min_args=2, max_args=4)
 def _o_ray(env, a):
     _st, view, rt = _ctx(env)

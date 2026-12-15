@@ -109,12 +109,13 @@ SYSTEM_CORE = r"""
        —— 谓词类（map/filter/find/any/all/count/sum/reduce/take_while/drop_while 等）都吃
           「一个列表 + 一段表达式」，用 it 指当前元素、idx 指下标，reduce 另有 acc。
           take_while(list, pred) = **从开头连续满足 pred 的那个前缀，遇第一个不满足即停**
-          （不是筛全部满足的；筛全表用 filter）。
+          （不是筛全部满足的；筛全表用 filter）。取连续段时 pred 要判**对方**（写 == side
+          取到同方、一起步就空）。index(list, i) **0-based**、越界 null（别写 len(list)）。
           ⚠ 上面这些（take_while/filter/map/ray…）返回的**都是列表**：要个数包 {"len": …}，别把
           列表直接喂给 + - * / 或 < <= > >=（类型报错）；拼表用 concat。
   字符串 cat split contains
   几何 piece_at(pos) · in_bounds(pos) · region(name, side?) · neighbors(pos) · ray(pos, dir, max?, pass?)
-       —— ray 沿 dir **从下一格起**返回（**不含起点 pos**）；**默认遇首个棋子即停（该格也纳入）**，
+       —— ray 沿 dir **从下一格起**返回（**不含起点 pos**，空点起点也不是首格）；**默认遇首个棋子即停（该格也纳入）**，
           不穿透最多看到最近一子。max=格数上限（省略/负数=不限）；**pass=true 才穿透棋子走完
           整条射线**（只受边界/max 限制）；「整条线/最长连续段」必须 pass=true。
   规则/状态读 legal_moves(piece) · simulate(action) · random(n) · can_act(side)
@@ -230,6 +231,11 @@ finish）。validate 的 errors 必须修完、warnings 逐条核实，**不许�
 ③ if 三个参数写全；④ 判断表达式纯读——不写状态、不用随机过滤合法性；
 ⑤ 谓词实参位置的数组是 AND，要返回列表用 {"list": […]}。
 
+交付前自测（写完 defs/合法点/胜负条件）：用 eval_rule 在开局（必要时模拟一手后）实测
+关键 def 返回值，别是**恒空/恒真/全盘**这类退化值；是就按语义查 ray 起点、take_while 谓词、
+index 越界后改 defs，**不许把 place_targets 放宽成全盘空格绕开校验**。开局必须能正常
+进行：不得一开局即终局、首手即分胜负。
+
 禁止浪费时间：
   · **禁止读平台源码找答案：core/、agent/（含 validate.py、engine.py）一律不读**。
     能力查 list_primitives()，现状查 get_rules_section()/get_state()；平台确实缺的写进
@@ -252,7 +258,7 @@ finish）。validate 的 errors 必须修完、warnings 逐条核实，**不许�
  ④ 谓词与落点自查（最高频两种写错）：
     · 谓词方向：take_while/drop_while 顺序走、遇首个不满足即停；数「连续同方/对方棋子」时
       核对 pred 的阵营（== side 还是 != side）与方向 —— 取反会静默变成「永取空/永取全程」。
-      写完拿具体局面默算返回值。
+      写完用 eval_rule 实测返回值。
     · 落点类棋子（只有落子）：写 place: true、moves 留空，**落点只看 place_targets**（写进
       moves 会双产走子动作+报 error），它必须引用你自己写的「合法落点」判定；
       **全盘空格 ≠ 合法落点**：空格列表
@@ -395,8 +401,9 @@ PLANNER_HINT = """玩家指令：{command}
   ① 作用域：这条指令作用于谁？（让我=单方 / 双方 / 对方）；
   ② 建模：这句话需要哪几个概念？分别落到哪个分区、哪些已有 defs 能复用、缺什么就在
      defs 里新造（list_primitives 看现状；别为「找不到名字对得上的原语」而改方向）；
-  ③ 自证：改完怎么证明它真的生效？compile_rules 成功 + validate 通过 + 探一遍开局动作
-     （走法列表非空、落点合法），而不是只看「没报错」。
+  ③ 自证：改完怎么证明它真的生效？compile_rules 成功 + validate 通过 + 用 eval_rule 实测
+     关键 def 的返回值（非恒空/恒真）+ 探一遍开局动作（走法列表非空、落点合法），
+     而不是只看「没报错」。
 然后 1–3 步做完：get_rules_section → patch_rules/write_file → compile_rules → validate → finish。
 本轮若附有【上一轮留下的笔记】，先读它建立方向感，但字段取值以 game.json 现状为准。"""
 
