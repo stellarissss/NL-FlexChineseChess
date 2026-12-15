@@ -154,12 +154,13 @@ class Build:
         引入的结构性 state 字段热并入当前对局」（见 core/state.hot_merge）。
         棋盘重开只允许「某方胜利 / 玩家手动」两条途径。
 
-        注意 **不含** configs/initial/board_state.json：那只是「初始布局」，
-        改它不代表规则变了（比如「再给我五个傻」只是多摆几枚子），由
-        touches_initial_layout() 单独判定走摆子热并入。
+        v4 起 game.json 是对局规则的唯一真源（含 setup 摆子），改它同时算
+        规则改动；摆子是否真变了由 touches_initial_layout() 单独判定。
+        旧 v2/v3 的 configs/{board,rules,pieces_red,pieces_black}.json 与
+        board_state.json 仍被兼容识别（历史构建里可能还在改这些文件）。
         """
         rule_files = {"board.json", "rules.json", "pieces_red.json",
-                      "pieces_black.json", "engine.py"}
+                      "pieces_black.json", "engine.py", "game.json"}
         for f in self.changed_files():
             rel = f.split(" ")[0]
             if not rel.startswith("games/"):
@@ -170,14 +171,56 @@ class Build:
         return False
 
     def touches_initial_layout(self) -> bool:
-        """初始布局（摆子）是否变了 —— 可以并入当前对局，不必重开。"""
+        """初始布局（摆子）是否变了 —— 可以并入当前对局，不必重开。
+
+        v4：摆子写在 games/<id>/game.json 的 setup 里，必须与上一版（当前
+        生效构建，其次出厂 APP_ROOT）逐字段对比 —— **不能**只看「改了
+        game.json」：adopt 是「按新布局搬棋子」（作弊语义），布局没变却
+        误调会把玩家走动的棋子瞬间拉回开局位。
+        旧 v3 的 configs/initial/board_state.json 仍识别（文件级变化）。
+        """
         for f in self.changed_files():
             rel = f.split(" ")[0]
             if not rel.startswith("games/"):
                 continue
-            if rel.rsplit("/", 1)[-1] == "board_state.json":
+            base = rel.rsplit("/", 1)[-1]
+            if base == "board_state.json":
+                return True
+            if base == "game.json" and self._game_setup_changed(rel):
                 return True
         return False
+
+    def _game_setup_changed(self, rel: str) -> bool:
+        """v4 game.json 的 setup（摆子）与上一版是否不同；没有可比基线时按未变处理。"""
+        root = getattr(self, "root", None)
+        if root is None:
+            return False
+        try:
+            new = json.loads((Path(root) / rel).read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        old = None
+        for base in (Path(paths.active_build_dir()), Path(paths.APP_ROOT)):
+            try:
+                p = Path(base) / rel
+                if p.is_file():
+                    old = json.loads(p.read_text(encoding="utf-8"))
+                    break
+            except Exception:
+                continue
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            return False
+        return _setup_signature(new) != _setup_signature(old)
+
+
+def _setup_signature(game: dict) -> str:
+    """v4 game.json 的「摆子签名」：setup（初始棋子）+ 棋盘尺寸。
+
+    只取会影响「初始局面」的部分：defs/pieces/turn/goal/ai 改了不算摆子变动。
+    """
+    return json.dumps({"setup": game.get("setup") or {},
+                       "size": (game.get("board") or {}).get("size")},
+                      sort_keys=True, ensure_ascii=False, default=str)
 
 
 def _new_id() -> str:

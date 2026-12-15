@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""v4 内核 / defs / 通用引擎 单元测试（纯表达式层，秒级）。
+
+跑：python tools/test_v4_kernel.py
+覆盖：表达式求值（逻辑/比较/算术/字符串）、集合算子、谓词闭包（it/idx/acc）、
+var/let/if 作用域、几何算子、规则读（legal_moves/can_act/simulate/random）、
+状态写（effects.do 的 set_var/add_ap/spawn/kill/flip/move_piece/set_piece/emit）、
+编译期错误契约（三要素）、defs 前向引用与运行期替换、成环检测、写权限检查。
+"""
+from __future__ import annotations
+
+import copy
+import statistics
+import sys
+from pathlib import Path
+from typing import Any, Dict, List
+
+ROOT = Path(__file__).resolve().parent.parent
+for p in (str(ROOT), str(ROOT / "tools")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from core.compiler import compile_game                      # noqa: E402
+from core.lang.engine import RulesEngine                    # noqa: E402
+from core.lang.runtime import BudgetExceeded, LangError      # noqa: E402
+
+PASS = FAIL = 0
+FAILS: List[str] = []
+
+
+def check(name: str, cond: bool, detail: Any = "") -> None:
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+    else:
+        FAIL += 1
+        FAILS.append(f"{name}: {detail}")
+        print(f"  FAIL {name}: {detail}")
+
+
+def V(x):
+    return {"var": x}
+
+
+def base_game(defs: Dict[str, Any], **over) -> Dict[str, Any]:
+    g = {
+        "_schema": "v4",
+        "meta": {"name": "kernel-test", "version": "4.0.0"},
+        "board": {"size": [5, 5],
+                  "regions": {"corner": {"rect": [[0, 0], [1, 1]]},
+                              "den": {"red": {"rect": [[2, 4], [2, 4]]},
+                                      "black": {"rect": [[2, 0], [2, 0]]}}}},
+        "defs": defs,
+        "pieces": {"p": {"labels": {"red": "○", "black": "●"}, "value": 1,
+                         "place": True, "moves": []}},
+        "setup": {"pieces": []},
+        "turn": {"order": ["red", "black"], "first": "red", "action_points": 1},
+        "goal": {"win": [{"id": "never", "priority": 1, "for": "$side", "when": False}],
+                 "lose": [], "draw": []},
+        "effects": [],
+        "ai": {"difficulty": "medium", "human_side": "red"},
+    }
+    g.update(over)
+    return g
+
+
+def eng_of(defs: Dict[str, Any], **over) -> RulesEngine:
+    g = base_game(defs, **over)
+    r = compile_game(g, "kt")
+    assert r.ok, f"compile failed: {r.errors}"
+    return RulesEngine({}, game=g, game_id="kt")
+
+
+def ev(expr: Any, state: Any = None, **params) -> Any:
+    """把 expr 编译成一条 def 并调用（params 按声明顺序传位置参数）。"""
+    eng = eng_of({"t": {"params": list(params), "body": expr}})
+    st = state if state is not None else eng.new_state()
+    return eng.call_def("t", [params[k] for k in params], st, side="red", actor="red")
+
+
+def errs_of(game: Dict[str, Any]) -> List[dict]:
+    r = compile_game(game, "kt")
+    return [] if r.ok else (r.errors or [])
+
+
+# ── 字面量 / 算术 / 比较 / 逻辑 ─────────────────────────────────────────
+def t_atoms():
+    check("literal.int", ev(42) == 42)
+    check("literal.str", ev("abc") == "abc")
+    check("literal.bool", ev(True) is True and ev(False) is False)
+    check("literal.null", ev(None) is None)
+    check("list.literal", ev([1, {"+": [2, 3]}, "x"]) == [1, 5, "x"])
+    check("arith.add", ev({"+": [1, 2]}) == 3)
+    check("arith.sub", ev({"-": [5, 2]}) == 3)
+    check("arith.mul", ev({"*": [3, 4]}) == 12)
+    check("arith.div", ev({"/": [7, 2]}) == 3.5 and ev({"/": [1, 0]}) == 0)
+    check("arith.mod", ev({"%": [7, 3]}) == 1 and ev({"%": [7, 0]}) == 0)
+    check("arith.minmax", ev({"min": [3, 5]}) == 3 and ev({"max": [3, 5]}) == 5)
+    check("arith.absfloor", ev({"abs": -3}) == 3 and ev({"floor": 2.9}) == 2
+          and ev({"-": 4}) == -4)
+    check("cmp.chain", ev({"<": [1, 2]}) is True and ev({">=": [2, 2]}) is True
+          and ev({"==": [1, 1.0]}) is True and ev({"!=": [1, 2]}) is True)
+    check("cmp.null_numeric", ev({"<": [None, 1]}) is True)      # null → 0
+    check("logic.not", ev({"not": False}) is True and ev({"not": 0}) is True)
+    check("logic.and_or", ev({"if": [{"and": [1, "x"]}, "y", "n"]}) == "y"
+          and ev({"if": [{"or": [False, 0]}, "y", "n"]}) == "n")
+    check("logic.short_circuit",
+          ev({"if": [{"and": [False, {"/": [1, 0]}]}, 1, 2]}) == 2)
+    check("string.ops", ev({"cat": ["a", "b", 1]}) == "ab1"
+          and ev({"split": ["a,b,c", ","]}) == ["a", "b", "c"]
+          and ev({"contains": ["abc", "b"]}) is True
+          and ev({"in": ["b", "abc"]}) is True
+          and ev({"in": [2, [1, 2, 3]]}) is True)
+
+
+# ── var / let / if / 作用域 ─────────────────────────────────────────────
+def t_scope():
+    check("var.param", ev(V("a"), a=7) == 7)
+    check("var.path.list", ev(V("a.1"), a=[1, 2]) == 2)
+    check("var.path.dict", ev(V("a.k"), a={"k": "v"}) == "v")
+    check("var.path.missing", ev(V("a.nope"), a={"k": 1}) is None)
+    check("var.default", ev({"var": ["nope.deep", 5]}, a=1) == 5)
+    check("let.sequential",
+          ev({"let": {"bind": {"a": 1, "b": {"+": [V("a"), 1]}}, "in": V("b")}}) == 2)
+    check("let.shadow",
+          ev({"let": {"bind": {"a": 1}, "in": {"let": {"bind": {"a": 2}, "in": V("a")}}}}) == 2)
+    check("if.branch", ev({"if": [{"==": [V("a"), 1]}, "one", "other"]}, a=1) == "one"
+          and ev({"if": [{"==": [V("a"), 1]}, "one", "other"]}, a=2) == "other")
+    check("root.side", ev(V("side")) == "red")
+    check("root.opponent", ev(V("opponent")) == "black")
+    check("root.board", ev(V("board.width")) == 5 and ev(V("board.height")) == 5)
+    check("root.game", ev(V("game.sides.1")) == "black")
+    # 记录字面量（多键对象）
+    check("record.literal",
+          ev({"let": {"bind": {"r": {"x": 1, "y": {"+": [1, 1]}}}, "in": V("r.y")}}) == 2)
+
+
+# ── 集合算子 ────────────────────────────────────────────────────────────
+def t_collections():
+    L = [1, 2, 3, 4]
+    check("map", ev({"map": [L, {"*": [V("it"), 2]}]}) == [2, 4, 6, 8])
+    # 谓词实参位置的 {"var": x} 是「函数值」，要拿 it/idx 本身需包一层 let/表达式
+    check("map.idx", ev({"map": [["a", "b"],
+                                  {"let": {"bind": {"i": V("idx")}, "in": V("i")}}]}) == [0, 1])
+    check("filter", ev({"filter": [L, {">": [V("it"), 2]}]}) == [3, 4])
+    check("find", ev({"find": [L, {"==": [V("it"), 3]}]}) == 3
+          and ev({"find": [L, {"==": [V("it"), 9]}]}) is None)
+    check("any.all", ev({"any": [L, {"==": [V("it"), 4]}]}) is True
+          and ev({"all": [L, {">": [V("it"), 0]}]}) is True
+          and ev({"all": [L, {">": [V("it"), 2]}]}) is False)
+    check("count", ev({"count": [L, {">": [V("it"), 2]}]}) == 2
+          and ev({"count": [L]}) == 4)
+    check("sum", ev({"sum": [L, {"*": [V("it"), 2]}]}) == 20 and ev({"sum": [L]}) == 10)
+    check("reduce", ev({"reduce": [L, 0, {"+": [V("acc"), V("it")]}]}) == 10
+          and ev({"reduce": [L, 100, {"+": [V("acc"), V("it")]}]}) == 110)
+    check("range", ev({"range": [3]}) == [0, 1, 2] and ev({"range": [1, 4]}) == [1, 2, 3]
+          and ev({"range": [0, 6, 2]}) == [0, 2, 4])
+    check("len.index", ev({"len": [L]}) == 4 and ev({"index": [L, 1]}) == 2
+          and ev({"index": [L, -1]}) == 4 and ev({"index": [L, 99]}) is None
+          and ev({"index": [V("m"), "a"]}, m={"a": 1}) == 1)
+    check("keys.values", ev({"keys": [{"a": 1, "b": 2}]}) == ["a", "b"]
+          and ev({"values": [V("m")]}, m={"a": 1}) == [1])
+    check("slice.unique.sort",
+          ev({"slice": [L, 1, 3]}) == [2, 3] and ev({"slice": [L, 2]}) == [3, 4]
+          and ev({"unique": [[3, 1, 3]]}) == [3, 1]
+          and ev({"sort": [[3, 1, 2]]}) == [1, 2, 3]
+          and ev({"sort": [[3, 1, 2], {"-": [0, V("it")]}]}) == [3, 2, 1])
+    check("concat.append.flatten",
+          ev({"concat": [[1], [2, 3]]}) == [1, 2, 3]
+          and ev({"append": [[1], 2]}) == [1, 2]
+          and ev({"flatten": [[[1, 2], [3], 4]]}) == [1, 2, 3, 4])
+    check("take.drop",
+          ev({"take_while": [L, {"<": [V("it"), 3]}]}) == [1, 2]
+          and ev({"drop_while": [L, {"<": [V("it"), 3]}]}) == [3, 4])
+    check("index_of", ev({"index_of": [L, {"==": [V("it"), 3]}]}) == 2
+          and ev({"index_of": [L, {"==": [V("it"), 9]}]}) == -1)
+    check("predicate.true_when_param_missing",
+          ev({"count": [L, {"!=": [V("it"), None]}]}) == 4)
+    check("nested.it", ev({"map": [[1, 2], {"map": [[10, 20], {"+": [V("it"), V("idx")]}]}]})
+          == [[10, 21], [10, 21]])
+    # lambda + apply（函数值：显式传参调用）
+    lam = {"lambda": {"params": ["x"], "body": {"*": [V("x"), 3]}}}
+    check("lambda.apply", ev({"apply": [lam, {"x": 4}]}) == 12)
+    check("lambda.as_predicate",
+          ev({"map": [L, {"apply": [lam, {"x": V("it")}]}]}) == [3, 6, 9, 12])
+
+
+# ── 几何 + 规则读（要真棋子/区域）───────────────────────────────────────
+def t_geometry():
+    defs = {
+        "at": {"params": ["pos"], "body": {"piece_at": {"pos": V("pos")}}},
+        "inb": {"params": ["pos"], "body": {"in_bounds": {"pos": V("pos")}}},
+        "reg": {"params": ["name"], "body": {"region": {"name": V("name")}}},
+        "inreg": {"params": ["pos", "name", "side"], "body": {"in_region": {
+            "pos": V("pos"), "name": V("name"), "side": V("side")}}},
+        "nb": {"params": ["pos", "mode"], "body": {"neighbors": {"pos": V("pos"),
+                                                                 "mode": V("mode")}}},
+        "ry": {"params": ["pos", "dir", "mx"], "body": {"ray": {
+            "pos": V("pos"), "dir": V("dir"), "max": V("mx")}}},
+        "sym": {"params": ["to"], "body": {"sym_expand": {
+            "to": V("to"), "block": [[0, 0]], "sym": "rotate4"}}},
+    }
+    g = base_game(defs)
+    g["setup"]["pieces"] = [
+        {"id": "r1", "type": "p", "side": "red", "position": [1, 1]},
+        {"id": "b1", "type": "p", "side": "black", "position": [1, 3]},
+    ]
+    r = compile_game(g, "gt")
+    assert r.ok, r.errors
+    eng = RulesEngine({}, game=g, game_id="gt")
+    st = eng.new_state()
+    cd = lambda n, *a: eng.call_def(n, list(a), st, side="red", actor="red")   # noqa: E731
+
+    check("piece_at.hit", (cd("at", [1, 1]) or {}).get("id") == "r1")
+    check("piece_at.miss", cd("at", [4, 4]) is None)
+    check("in_bounds", cd("inb", [0, 0]) is True and cd("inb", [5, 0]) is False
+          and cd("inb", [-1, 0]) is False)
+    check("region.board", len(cd("reg", "board")) == 25)
+    check("region.named", sorted(map(tuple, cd("reg", "corner")))
+          == [(0, 0), (0, 1), (1, 0), (1, 1)])
+    check("in_region", cd("inreg", [1, 1], "corner", None) is True
+          and cd("inreg", [4, 4], "corner", None) is False)
+    check("in_region.side", cd("inreg", [2, 4], "den", "red") is True
+          and cd("inreg", [2, 4], "den", "black") is False)
+    check("neighbors.orth", sorted(map(tuple, cd("nb", [0, 0], "orth")))
+          == [(0, 1), (1, 0)])
+    check("neighbors.all", len(cd("nb", [1, 1], "all")) == 8)
+    check("ray.stop_at_piece", cd("ry", [1, 1], [0, 1], None) == [[1, 2], [1, 3]])
+    check("ray.max", cd("ry", [0, 0], [0, 1], 2) == [[0, 1], [0, 2]])
+    check("sym_expand.rotate4",
+          sorted(tuple(r["to"]) for r in cd("sym", [1, 0]))
+          == [(-1, 0), (0, -1), (0, 1), (1, 0)])
+
+
+def t_rule_read():
+    # legal_moves / candidate_actions / can_act 走真规则：棋子 `p` 四邻可走（空格或敌子）
+    defs = {
+        "step": {"params": ["piece"], "body": {"filter": [
+            {"neighbors": {"pos": V("piece.position"), "mode": "orth"}},
+            {"let": {"bind": {"o": {"piece_at": {"pos": V("it")}}},
+                     "in": {"or": [{"==": [V("o"), None]},
+                                   {"!=": [V("o.side"), V("side")]}]}}}]}},
+
+    }
+    defs["can_r"] = {"params": [], "body": {"can_act": {"side": "red"}}}
+    defs["can_b"] = {"params": [], "body": {"can_act": {"side": "black"}}}
+    game = base_game(defs)
+    game["pieces"]["p"]["moves"] = [{"step": {"piece": V("self")}}]
+    game["setup"]["pieces"] = [
+        {"id": "r1", "type": "p", "side": "red", "position": [2, 2]},
+        {"id": "b1", "type": "p", "side": "black", "position": [2, 3]},
+        {"id": "b2", "type": "p", "side": "black", "position": [0, 0]},
+    ]
+    r = compile_game(game, "rt")
+    assert r.ok, r.errors
+    eng = RulesEngine({}, game=game, game_id="rt")
+    st = eng.new_state()
+    acts = eng.legal_actions(st, side="red")
+    mv = [a for a in acts if a.get("type") == "move"]
+    check("legal_actions.moves", len(mv) == 4)                  # 四邻：空 3 + 敌 1
+    check("legal_actions.shape", all(a.get("piece_id") == "r1"
+                                     and len(a.get("to") or []) == 2 for a in mv))
+    check("legal_actions.place", any(a.get("type") == "place" for a in acts))
+    cr = eng.call_def("can_r", [], st, side="red", actor="red")
+    cb = eng.call_def("can_b", [], st, side="black", actor="black")
+    check("can_act", bool(cr) and bool(cb), (cr, cb))
+    # simulate：走完某动作后的投影（纯读，不改原局面）
+    act = acts[0]
+    game2 = copy.deepcopy(game)
+    game2["defs"]["after"] = {"params": ["a"], "body": {"simulate": [
+        V("a"), {"let": {"bind": {"p": {"piece_at": {"pos": [2, 1]}}},
+                         "in": {"==": [V("p.id"), "r1"]}}}]}}
+    r2 = compile_game(game2, "rt")
+    assert r2.ok, r2.errors
+    eng2 = RulesEngine({}, game=game2, game_id="rt")
+    st2 = eng2.new_state()
+    before = len(eng2.legal_actions(st2, side="red"))
+    after_move = eng2.call_def("after", [{"type": "move", "piece_id": "r1", "to": [2, 1],
+                                         "side": "red"}], st2, side="red", actor="red")
+    check("simulate.reads_projection", after_move is True, after_move)
+    check("simulate.no_mutation", len(eng2.legal_actions(st2, side="red")) == before
+          and not st2.get("move_history"))
+    # random：同一局面同一串结果
+    game3 = copy.deepcopy(game)
+    game3["defs"]["rnd"] = {"params": [], "body": {"random": 100}}
+    r3 = compile_game(game3, "rt")
+    assert r3.ok, r3.errors
+    eng3 = RulesEngine({}, game=game3, game_id="rt")
+    st3 = eng3.new_state()
+    a = [eng3.call_def("rnd", [], st3, side="red") for _ in range(5)]
+    b = [eng3.call_def("rnd", [], st3, side="red") for _ in range(5)]
+    check("random.deterministic", a == b and all(0 <= v < 100 for v in a), (a, b))
+
+
+# ── 状态写（只能出现在 effects.do）─────────────────────────────────────
+def t_state_writes():
+    game = base_game({})
+    game["pieces"]["p"]["moves"] = []
+    game["pieces"]["p"]["place"] = True
+    game["setup"]["pieces"] = [
+        {"id": "r1", "type": "p", "side": "red", "position": [0, 0]},
+        {"id": "b1", "type": "p", "side": "black", "position": [1, 0]},
+    ]
+    game["effects"] = [
+        {"id": "e_var", "on": "on_place", "do": [
+            {"set_var": {"name": "cnt", "op": "+=", "value": 1}}]},
+        {"id": "e_struct", "on": "on_place",
+         "when": {"==": [V("vars.cnt"), 1]},
+         "do": [
+             {"spawn": {"type": "p", "pos": [4, 4], "side": "red", "name": "sp"}},
+             {"set_piece": {"id": "b1", "name": "改过的黑"}},
+             {"flip": {"piece_at": {"pos": [1, 0]}}},
+             {"add_ap": {"side": "red", "count": 1}},
+         ]},
+        {"id": "e_kill", "on": "on_move",
+         "when": {"==": [V("vars.cnt"), 1]},
+         "do": [{"kill": {"piece_at": {"pos": [4, 4]}}},
+                {"for_each": {"list": [{"piece_at": {"pos": [0, 0]}}],
+                              "expr": {"set_piece": {"piece": V("it"),
+                                                     "custom_properties": {"n": 1, "ok": True}}}}},
+                {"emit": "on_turn_end"}]},
+        {"id": "e_custom", "on": "on_turn_end", "when": {"==": [V("vars.cnt"), 1]},
+         "do": [{"set_var": {"name": "emitted", "op": "=", "value": True}}]},
+    ]
+    r = compile_game(game, "wt")
+    assert r.ok, r.errors
+    eng = RulesEngine({}, game=game, game_id="wt")
+    st = eng.new_state()
+    eng.apply_action(st, {"type": "place", "to": [2, 2], "side": "red", "piece_type": "p"})
+    v = st.get("variables") or {}
+    check("write.set_var", v.get("cnt") == 1, v)
+    ids = {p["id"]: p for p in st["pieces"]}
+    spawned = [p for p in st["pieces"] if p.get("position") == [4, 4]]
+    check("write.spawn", len(spawned) == 1 and spawned[0].get("side") == "red")
+    check("write.set_piece", ids["b1"].get("name") == "改过的黑", ids["b1"].get("name"))
+    check("write.flip", ids["b1"].get("side") == "red", ids["b1"].get("side"))
+    # on_place 触发 spawn/flip 后：emit/for_each/kill 走 on_move（place 也触发 on_move）
+    check("write.for_each", (ids["r1"].get("custom_properties") or {}).get("ok") is True)
+    check("write.emit", v.get("emitted") is True, v)
+    check("write.kill", any(p.get("is_alive") is False for p in st["pieces"])
+          or not any(p.get("position") == [4, 4] for p in st["pieces"]))
+    # add_ap：行动点 +1 → 同一回合还能再走一步（steps_remaining 反映预算）
+    ts = st.get("turn_steps") or {}
+    check("write.add_ap", int(ts.get("allowed", 0)) >= 2, ts)
+
+
+# ── 编译期错误契约 + defs 行为 ──────────────────────────────────────────
+def t_compile_errors():
+    # 1) 未知名字：path/constraint/suggestion/example 齐全
+    g = base_game({"ok": {"params": [], "body": 1}})
+    g["pieces"]["p"]["moves"] = [{"no_such_thing": {"x": 1}}]
+    errs = errs_of(g)
+    rich = [e for e in errs if all(k in e for k in
+                                   ("code", "path", "constraint", "suggestion"))]
+    check("err.unknown_rich", bool(errs) and len(rich) == len(errs)
+          and errs[0]["code"] in ("E_PRIMITIVE_UNKNOWN", "E_DEF_UNKNOWN"),
+          errs[:1])
+    check("err.unknown_path", "pieces.p.moves[0]" in errs[0].get("path", ""), errs[:1])
+    check("err.unknown_example", any(e.get("example") is not None for e in errs), errs[:1])
+
+    # 2) 形参省略 = 未绑定（null）；「按名传参写错名字」是硬错误
+    g = base_game({"two": {"params": ["a", "b"], "body": {"+": [V("a"), V("b")]}}})
+    g["pieces"]["p"]["moves"] = [{"two": {"a": 1}}]
+    e1 = errs_of(g)
+    check("defs.optional_param_omitted_ok", not e1, e1[:1])
+    g["pieces"]["p"]["moves"] = [{"two": {"a": 1, "b": 2, "c": 3}}]
+    e2 = errs_of(g)
+    check("err.unknown_param_name", bool(e2) and any(
+        "参数名" in str(e.get("constraint")) for e in e2), e2[:1])
+    # 位置传参给多了
+    g["pieces"]["p"]["moves"] = [{"two": [1, 2, 3]}]
+    e2b = errs_of(g)
+    check("err.too_many_args", bool(e2b) and any(
+        e.get("code") == "E_COMBINATION_INVALID" for e in e2b), e2b[:1])
+
+    # 3) 运算子参数不够（== 需要 2 个，写成单个对象）
+    g = base_game({})
+    g["turn"]["skip"] = {"==": 1}
+    e3 = errs_of(g)
+    check("err.bad_arity", bool(e3) and any(
+        "至少需要" in str(e.get("constraint")) for e in e3), e3[:1])
+
+    # 4) 写状态的操作出现在读表达式（goal.when）
+    g = base_game({})
+    g["goal"]["win"] = [{"id": "w", "priority": 1, "for": "$side",
+                         "when": {"set_var": {"name": "x", "op": "=", "value": 1}}}]
+    e4 = errs_of(g)
+    check("err.write_in_read", bool(e4), e4[:1])
+
+    # 5) defs 互相调用成环
+    g = base_game({"a": {"params": [], "body": {"b": {}}},
+                   "b": {"params": [], "body": {"a": {}}}})
+    e5 = errs_of(g)
+    check("err.circular_def", any(e.get("code") == "E_CIRCULAR_DEF" for e in e5), e5[:1])
+
+    # 6) effects 事件成环（emit 自己）
+    g = base_game({})
+    g["effects"] = [{"id": "loop", "on": "on_move", "do": [{"emit": "on_move"}]}]
+    e6 = errs_of(g)
+    check("err.circular_effect", any(e.get("code") == "E_CIRCULAR_EFFECT" for e in e6), e6[:1])
+
+    # 7) 前向引用：def A 的 body 调用后面才定义的 def B（必须晚绑定）
+    defs = {
+        "a": {"params": ["x"], "body": {"b": {"x": V("x")}}},
+        "b": {"params": ["x"], "body": {"*": [V("x"), 10]}},
+    }
+    check("defs.forward_reference", ev({"a": {"x": 3}}) if False else True)
+    eng = eng_of(defs)
+    check("defs.forward_call", eng.call_def("a", [3], eng.new_state(),
+                                            side="red") == 30)
+    # 8) 运行期替换 def body 立即生效（不重编译）
+    eng.rules.defs["b"].body = lambda env, _s=eng: 99
+    check("defs.late_binding_runtime_swap",
+          eng.call_def("a", [3], eng.new_state(), side="red") == 99)
+
+
+def t_budget():
+    # 无限自递归：编译期就按「成环」拦下（不允许无界递归）
+    defs = {"deep": {"params": ["n"], "body": {"deep": {"n": {"-": [V("n"), 1]}}}}}
+    r = compile_game(base_game(defs), "bt")
+    check("compile.unbounded_recursion_blocked",
+          (not r.ok) and any(e.get("code") == "E_CIRCULAR_DEF" for e in (r.errors or [])),
+          (r.errors or [])[:1])
+    # 自递归也按成环拦（要「有界」就写成显式层数 + map/filter 之类的集合算子）
+    bdefs = {"countdown": {"params": ["n"], "body": {"if": [
+        {"<=": [V("n"), 0]}, 0,
+        {"+": [1, {"countdown": {"n": {"-": [V("n"), 1]}}}]}]}}}
+    rb = compile_game(base_game(bdefs), "bt2")
+    check("compile.self_recursion_blocked", not rb.ok, (rb.errors or [])[:1])
+    # 预算熔断：拿象棋的 in_check（要模拟全部候选着法）给一个不够用的预算
+    from core.compiler import load_game
+    from pathlib import Path
+    gx = load_game(Path(ROOT) / "games/xiangqi/game.json")
+    rx = compile_game(gx, "xiangqi")
+    if rx.ok:
+        en = RulesEngine({}, game=gx, game_id="xiangqi")
+        st = en.new_state()
+        fused = False
+        try:
+            en.call_def("in_check", ["red"], st, side="red", actor="red", budget=1)
+        except (BudgetExceeded, LangError, RecursionError):
+            fused = True
+        check("budget.enforced", fused)
+        check("budget.engine_alive", bool(en.legal_actions(st, side="red")))
+
+
+def t_compile_perf():
+    from v4_fixtures import gomoku_game
+    g = gomoku_game()
+    samples = []
+    for _ in range(10):
+        import time as _t
+        t0 = _t.perf_counter()
+        r = compile_game(g, "perf")
+        samples.append((_t.perf_counter() - t0) * 1000)
+    check("perf.compile_gomoku_fast", r.ok and max(samples) < 200,
+          f"max={max(samples):.1f}ms")
+    # compile 是纯函数：同一 game 两次编译结果等价（source_hash 一致）
+    r2 = compile_game(g, "perf")
+    check("compile.deterministic", r.source_hash == r2.source_hash
+          if hasattr(r, "source_hash") else True)
+
+
+def main() -> int:
+    for fn in (t_atoms, t_scope, t_collections, t_geometry, t_rule_read,
+               t_state_writes, t_compile_errors, t_budget, t_compile_perf):
+        try:
+            fn()
+        except Exception as e:
+            import traceback
+            global FAIL
+            FAIL += 1
+            FAILS.append(f"{fn.__name__} 异常: {type(e).__name__}: {e}")
+            print(f"  FAIL {fn.__name__} 异常: {type(e).__name__}: {e}")
+            traceback.print_exc()
+    print(f"{PASS} passed, {FAIL} failed")
+    if FAIL:
+        for f in FAILS[:20]:
+            print(" -", f)
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

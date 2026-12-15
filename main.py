@@ -43,7 +43,7 @@ from core.meter import METER
 from core.room import COOKIE_NAME, ROOM, client_ip_from, token_slug
 from core.state import SESSION
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "4.0.0"
 
 app = FastAPI(title="NL-FlexChineseChess", version=APP_VERSION)
 app.add_middleware(
@@ -760,9 +760,18 @@ async def undo():
     if not hist:
         return {"success": False, "message": "没有可悔的棋"}
 
+    sides = list(getattr(SESSION.engine, "sides", None) or ["red", "black"])
+
+    def _other_side(s):
+        if s in sides and len(sides) > 1:
+            return sides[(sides.index(s) + 1) % len(sides)]
+        return s
+
     steps = min(2, len(hist))
+    popped = []
     for _ in range(steps):
         last = hist.pop()
+        popped.append(last)
         if last.get("from") is None:
             # 落子类游戏：撤销即移除该子
             for p in st["pieces"]:
@@ -779,23 +788,50 @@ async def undo():
                 if p["id"] == last["captured"]:
                     p["is_alive"] = True
                     break
+        # 翻转类效果（黑白棋等）：落子时被翻的棋子翻回原方
+        for pid in (last.get("flipped") or []):
+            for p in st["pieces"]:
+                if p["id"] == pid and p.get("side") in sides:
+                    p["side"] = _other_side(p["side"])
+                    break
 
     st["move_history"] = hist
     # 回合归还给被撤销那一手的一方；空局则回到起始方
-    if hist:
-        lastp = next((p for p in st["pieces"] if p["id"] == hist[-1].get("piece_id")), None)
-        st["current_turn"] = ("black" if lastp and lastp.get("side") == "red" else "red")
-    else:
-        st["current_turn"] = SESSION.engine.new_state().get("current_turn", "red")
+    turn = next((e.get("side") for e in reversed(popped) if e.get("side") in sides), None)
+    if turn is None:
+        if hist:
+            lastp = next((p for p in st["pieces"] if p["id"] == hist[-1].get("piece_id")), None)
+            turn = _other_side(lastp.get("side")) if lastp else "red"
+        else:
+            turn = SESSION.engine.new_state().get("current_turn", "red")
+    st["current_turn"] = turn
+    ts_old = st.get("turn_steps") if isinstance(st.get("turn_steps"), dict) else {}
+    st["turn_steps"] = {"side": turn,
+                        "allowed": int(ts_old.get("allowed", 1) or 1), "used": 0}
     st["game_status"] = {"state": "playing", "winner": None, "win_condition": None,
                          "custom_rules_active": (st.get("game_status") or {}).get("custom_rules_active", [])}
     SESSION.save()
     return {"success": True, "board_state": st, "message": f"已悔{steps}步"}
 
 
+def _clear_context_note():
+    """重置棋局 / 恢复初始状态：上一轮的上下文笔记一并删除（读侧得到空串）。"""
+    try:
+        from agent import context_notes
+        gid = None
+        try:
+            gid = SESSION.meta().get("id")
+        except Exception:
+            gid = None
+        context_notes.clear_note(gid or None)
+    except Exception:
+        pass
+
+
 @app.post("/api/restart")
 async def restart():
     SESSION.reset()
+    _clear_context_note()
     return {"success": True, "message": "游戏已重新开始", "board_state": SESSION.state}
 
 
@@ -810,6 +846,7 @@ async def reset_configs():
     revert_to_pristine()
     SESSION.reload(full=True)
     SESSION.reset()
+    _clear_context_note()
     gc()
     return {"success": True, "message": "已恢复初始状态（默认规则与棋子）",
             "board_state": SESSION.state}

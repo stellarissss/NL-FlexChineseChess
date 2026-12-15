@@ -32,12 +32,14 @@ WRITE_DENIED_PREFIXES = ("main.py", "run.py", "core/", "agent/")
 
 # ── v3 常量 ──────────────────────────────────────────────────────────────
 # game.json 顶层语义分区（手册 §5.2 / §17.3，Agent 按"玩家动词"定位的唯一入口）
-RULE_SECTIONS = ("board", "pieces", "setup", "turn", "goal",
-                 "mechanisms", "effects", "ai", "meta")
-# list_primitives 的 domain 取值（手册 §4.2 / §15.1）
-PRIMITIVE_DOMAINS = ("selector", "move", "goal", "turn", "mech", "effect", "condition")
-_DOMAIN_ALIASES = {"sel": "selector", "select": "selector", "cond": "condition",
-                   "mechanism": "mech"}   # 其余 domain 已是规范名，原样通过
+# v4：顶层分区多了一个 defs（开放原语定义），没有 mechanisms（旧机制枚举已废弃：
+# 同类能力用 defs + effects + goal 表达式写出来）。
+RULE_SECTIONS = ("board", "defs", "pieces", "setup", "turn", "goal",
+                 "effects", "ai", "meta")
+# list_primitives 的过滤域（v4：只有内核算子 + 当前 defs 两族）
+PRIMITIVE_DOMAINS = ("kernel", "defs")
+_DOMAIN_ALIASES = {"op": "kernel", "ops": "kernel", "k": "kernel",
+                   "def": "defs", "definitions": "defs"}
 
 # 内置原语字典（手册 §6/7.4/8.3/9.2/10.2/11.2/12.3-12.4 逐条摘录）。
 # 若 core.compiler 暴露 PRIMITIVE_REGISTRY / PRIMITIVES，优先读注册表；
@@ -260,12 +262,12 @@ TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_rules_section",
-            "description": "v3：只读 game.json 的一个顶层语义分区（board/pieces/setup/turn/goal/mechanisms/effects/ai/meta），返回该分区的 JSON 文本。定位玩法概念第一步：玩家动词→分区，一次读对、零绕路。省略 section 则返回全部顶层键与各分区摘要。",
+            "description": "只读 game.json 的一个顶层语义分区（board/defs/pieces/setup/turn/goal/effects/ai/meta），返回该分区的 JSON 文本。定位玩法概念第一步：玩家动词→分区，一次读对、零绕路。省略 section 则返回全部顶层键与各分区摘要。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "section": {"type": "string",
-                                "description": "顶层分区名：board|pieces|setup|turn|goal|mechanisms|effects|ai|meta"},
+                                "description": "顶层分区名：board|defs|pieces|setup|turn|goal|effects|ai|meta"},
                 },
             },
         },
@@ -274,7 +276,7 @@ TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "patch_rules",
-            "description": "v3：对 SSOT（games/<game>/game.json）做定点 patch，只改一处、全项目生效。path 是 game.json 内的点分路径（如 goal.win 或 pieces.horse.moves），value 是新值；首段必须是语义分区。改完必须立即 compile_rules()。",
+            "description": "对 SSOT（games/<game>/game.json）做定点 patch，只改一处、全项目生效。path 是 game.json 内的点分路径（如 goal.win 或 pieces.horse.moves），value 是新值；首段必须是语义分区（含 defs）。改完必须立即 compile_rules()。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -289,7 +291,7 @@ TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "compile_rules",
-            "description": "v3：立即编译当前 game.json（Schema→原语→引用→组合→语义五阶段）。成功返回结构化摘要；失败逐条返回 path+constraint+suggestion，按建议修正后重编。本轮改过 game.json 必须编译成功才能 finish。",
+            "description": "立即编译当前 game.json（结构 → 表达式/defs → 引用 → 语义全量校验）。成功返回结构化摘要；失败逐条返回 path+constraint+suggestion，按建议修正后重编。本轮改过 game.json 必须编译成功才能 finish。",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -297,12 +299,12 @@ TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "list_primitives",
-            "description": "v3：查原语字典，防拼写错误。可按 domain 过滤：selector|move|goal|turn|mech|effect|condition。未知原语先查这里，不要凭记忆猜原语名/kind/pattern。",
+            "description": "查原语清单，防拼写错误：列出「内核算子 + 当前 defs」。可按 domain 过滤：kernel（内核算子：参数/说明/是否写状态）| defs（当前 game.json 已定义的开放原语名/参数/doc）。未知名字先查这里，不要凭记忆猜。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "domain": {"type": "string",
-                               "description": "可选过滤域：selector|move|goal|turn|mech|effect|condition（别名 sel/cond 亦可）"},
+                               "description": "可选过滤域：kernel|defs（不填=两族都列）"},
                 },
             },
         },
@@ -311,7 +313,7 @@ TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "register_plugin",
-            "description": "v3 极端兜底：在 games/<game>/plugins/registry.json 注册一个插件（id/provides/file/name），用于内置原语确实表达不了的天才玩法。受白名单与格式强校验；只增不改、不改内核。普通改造不要用。",
+            "description": "已废弃（v4 取消插件）：新能力一律写成 game.json 的 defs 开放原语。调用只会返回改用 defs 的指引，不落文件。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -328,7 +330,7 @@ TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "validate",
-            "description": "校验构建：Python 语法、引擎随机对局自检、JS 语法、HTTP 冒烟、v3 game.json 编译门禁。返回 ok/errors。",
+            "description": "校验构建：Python 语法、引擎随机对局自检、JS 语法、HTTP 冒烟、game.json 编译门禁。返回 ok/errors。",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -520,45 +522,49 @@ def _track_rules_write(ctx: "ToolContext", rel: str):
         ctx.mark_rules_modified("plugins/registry.json")
 
 
-def _load_primitive_registry() -> Dict[str, Dict[str, str]]:
-    """优先读编译器暴露的原语注册表；无则用内置字典（与手册一致）兜底。
-
-    core.compiler 由 V3-01 交付，契约不保证暴露注册表；这里容忍任意形态：
-    - 若提供 PRIMITIVES / PRIMITIVE_REGISTRY（dict）且含 domain 键 → 采用；
-    - 若提供 list_primitives() 可调用 → 采用其返回；
-    - 否则用 _BUILTIN_PRIMITIVES，保证 Agent 查字典这条路径永远可用。
-    """
-    registry = {d: dict(v) for d, v in _BUILTIN_PRIMITIVES.items()}
+def _kernel_docs() -> Dict[str, Dict[str, Any]]:
+    """内核算子清单（名字/参数/说明/是否写状态）——来自内核自己的文档表。"""
     try:
-        from core import compiler as _c
-        for attr in ("PRIMITIVE_REGISTRY", "PRIMITIVES", "DOMAINS"):
-            reg = getattr(_c, attr, None)
-            if isinstance(reg, dict) and any(k in reg for k in PRIMITIVE_DOMAINS):
-                return {d: dict(reg.get(d, {})) for d in PRIMITIVE_DOMAINS}
-        fn = getattr(_c, "list_primitives", None)
-        if callable(fn):
-            reg = fn()
-            if isinstance(reg, dict) and any(k in reg for k in PRIMITIVE_DOMAINS):
-                return {d: dict(reg.get(d, {})) for d in PRIMITIVE_DOMAINS}
-        # 编译器当前以 primitive_names(domain)->List[str] 暴露注册表；把它作为
-        # "编译器实际接受的规范名"并入内置字典，语义说明仍取手册内置字典。
-        names_fn = getattr(_c, "primitive_names", None)
-        if callable(names_fn):
-            for d in PRIMITIVE_DOMAINS:
-                try:
-                    names = list(names_fn(d) or [])
-                except Exception:
-                    names = []
-                if names:
-                    registry.setdefault(d, {})
-                    known = set(registry[d]) | {n.split(".")[0] for n in registry[d]}
-                    extra = [n for n in names if n not in known and f"{n}" not in registry[d]]
-                    registry[d]["_compiler_canonical"] = ", ".join(names)
-                    for n in extra:
-                        registry[d][n] = "（编译器注册名，语义见手册同名原语）"
+        from core.lang import ops as _ops
+        d = _ops.kernel_docs()
+        if isinstance(d, dict):
+            return d
     except Exception:
         pass
-    return registry
+    try:
+        from core import compiler as _c
+        d = _c.list_primitives()
+        if isinstance(d, dict) and isinstance(d.get("kernel"), dict):
+            return d["kernel"]
+    except Exception:
+        pass
+    return {}
+
+
+def _defs_catalog(ctx: "ToolContext") -> Dict[str, Dict[str, Any]]:
+    """当前 game.json 里已定义的开放原语（名字 → 参数/说明）——活范例。"""
+    out: Dict[str, Dict[str, Any]] = {}
+    try:
+        path = ctx.build.resolve(f"games/{ctx.game_id}/game.json")
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return out
+    defs = data.get("defs")
+    if not isinstance(defs, dict):
+        return out
+    for name, spec in defs.items():
+        if not isinstance(spec, dict):
+            out[str(name)] = {"params": [], "doc": "", "code": []}
+            continue
+        # code：哪些形参是「代码参数」（传表达式/谓词，求值时在其绑定下展开）。
+        # list_primitives 用它给这些形参加 `*` 后缀，与 DefSpec.signature() 口径一致。
+        code = spec.get("code")
+        if not isinstance(code, (list, tuple)):
+            code = []
+        out[str(name)] = {"params": list(spec.get("params") or []),
+                          "doc": str(spec.get("doc") or ""),
+                          "code": [str(c) for c in code]}
+    return out
 
 
 async def dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
@@ -774,7 +780,7 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         section = (args.get("section") or "").strip()
         if not path.exists():
             return ("ERROR: 找不到 SSOT 规则文件 games/%s/game.json。"
-                    "v3 玩法语义只有一个入口；请先用 write_file 建立该文件"
+                    "玩法语义只有一个入口；请先用 write_file 建立该文件"
                     "（含 _schema/meta/board/pieces/setup/turn/goal/mechanisms/effects/ai）再 patch。"
                     % ctx.game_id)
         ctx.reads += 1
@@ -923,22 +929,52 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         return "\n".join(lines)
 
     if name == "list_primitives":
-        # 手册 §4.2 / §15.1：查原语字典，先查后写，不猜名字。
+        # 查字典，先查后写，不猜名字：defs（本棋种的活范例）在前，内核算子（通用语言）在后
         domain = (args.get("domain") or "").strip().lower()
         domain = _DOMAIN_ALIASES.get(domain, domain)
-        registry = _load_primitive_registry()
-        if domain:
-            if domain not in PRIMITIVE_DOMAINS:
-                return (f"ERROR: 未知 domain '{domain}'。可用：" +
-                        "|".join(PRIMITIVE_DOMAINS))
-            body = {domain: registry.get(domain, {})}
-        else:
-            body = registry
-        return ("v3 原语字典（写 game.json 前先核对 kind/on/pattern/原语名，未知原语不要猜）：\n" +
-                json.dumps(body, ensure_ascii=False, indent=2))
+        if domain and domain not in PRIMITIVE_DOMAINS:
+            return (f"ERROR: 未知 domain '{domain}'。可用：kernel|defs"
+                    "（kernel=内核算子；defs=当前 game.json 里的开放原语定义）")
+        parts = []
+        if domain in ("", "defs"):
+            defs = _defs_catalog(ctx)
+            if defs:
+                lines = [f"【当前 defs】games/{ctx.game_id}/game.json 已有的开放原语"
+                         "（直接可调用，也是自己造 def 的活范例；body 见 get_rules_section(\"defs\")）"
+                         "（形参后带 * = 代码参数：传表达式/谓词，求值时在其绑定下展开）"]
+                for nm in sorted(defs):
+                    info = defs[nm]
+                    code = set(info.get("code") or [])
+                    sig = ", ".join(
+                        str(p) + ("*" if str(p) in code else "")
+                        for p in (info.get("params") or []))
+                    lines.append(f"- {nm}({sig}): {info.get('doc') or ''}")
+                parts.append("\n".join(lines))
+            else:
+                parts.append("【当前 defs】（空：这个棋种的 game.json 还没有 defs 定义）")
+        if domain in ("", "kernel"):
+            kernel = _kernel_docs()
+            lines = ["【内核算子】（通用语言；参数次序/说明以此为准；[写]=只能出现在 effects.do）"]
+            for nm in sorted(kernel):
+                d = kernel.get(nm) or {}
+                sig = ", ".join(str(a) for a in (d.get("args") or []))
+                mut = " [写]" if d.get("mutates") else ""
+                lines.append(f"- {nm}({sig}){mut}: {d.get('doc') or ''}")
+            if not kernel:
+                lines.append("（内核文档不可用）")
+            parts.append("\n".join(lines))
+        return "\n\n".join(parts)
 
     if name == "register_plugin":
-        # 手册 §16：极端兜底，只增独立文件 + 强白名单 + 注册门禁；不动内核。
+        # v4：插件机制已被「defs 开放原语」取代（任何能力都写成 game.json 里的
+        # 表达式定义，不再需要往内核里塞 Python 钩子）。这里保留工具名只为给出
+        # 明确指引，不再落任何文件。
+        return ("ERROR: v4 已取消插件：任何新能力都写成 game.json 的 defs 开放原语"
+                "（{\"名字\": {\"params\": [...], \"doc\": \"...\", \"body\": 表达式}}），"
+                "再在规则分区用 {\"名字\": 参数} 调用。先 list_primitives('defs') 看现有 defs，"
+                "缺什么就用内核算子拼一个，然后 compile_rules()。若内核算子确实表达不了，"
+                "把缺口写进 summary 交给开发者补内核。")
+    if name == "register_plugin_legacy_removed":
         pid = (args.get("plugin_id") or "").strip()
         provides = (args.get("provides") or "").strip()
         file_name = (args.get("file") or "").strip()

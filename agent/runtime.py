@@ -10,6 +10,7 @@ import traceback
 from typing import Any, Dict, List, Optional
 
 from agent import prompts
+from agent import context_notes
 from agent.llm import CLIENT, LLMError
 from agent.tools import TOOLS, FastPathState, ToolContext, dispatch, is_fast_path
 from agent.validate import (alive_type_counts, classify_validation_errors,
@@ -277,7 +278,7 @@ class AgentRuntime:
 
             messages: List[Dict[str, Any]] = [
                 {"role": "system", "content": prompts.system_prompt()},
-                {"role": "user", "content": hint},
+                {"role": "user", "content": context_notes.inject_into(hint, self.game_id)},
             ]
             breaker = ValidateLoopBreaker()  # validate 死结软熔断（每个 job 独立计数）
 
@@ -676,6 +677,24 @@ class AgentRuntime:
             pass  # 对账失败不影响发布，铁律优先
 
         self.emit("publish", "已发布新版本", summary)
+        # 上下文笔记（P0-C）：发布成功后起一个**不阻塞**的后台任务，让 LLM 把本轮
+        # 改动压成五行短笔记落盘；下一轮改造时注入 user 侧（不进 system 前缀）。
+        try:
+            meta_now: Dict[str, Any] = {}
+            try:
+                meta_now = session.meta()
+            except Exception:
+                pass
+            diff_txt = ""
+            try:
+                diff_txt = json.dumps(self.objective_diff or {}, ensure_ascii=False)[:900]
+            except Exception:
+                pass
+            context_notes.schedule_write(
+                self.game_id, summary=summary, diff_summary=diff_txt,
+                game_meta=meta_now, on_log=lambda k, t, d="": self.emit(k, t, d))
+        except Exception:
+            pass  # 笔记只是增益，任何异常都不能影响发布结果
         # 裁判文件被动过要在结果里亮出来，不允许静默
         touched_judge = [f for f in self.build.changed_files()
                          if f.startswith("tools/")]
@@ -692,6 +711,12 @@ class AgentRuntime:
     # ── 回滚 ──
     def rollback_last(self):
         ok, msg = rollback_last()
+        if ok:
+            # 撤回修改：笔记描述的已是被撤掉的那一版 → 一起删（读侧得到空串）
+            try:
+                context_notes.clear_note(self.game_id)
+            except Exception:
+                pass
         return ok, msg
 
     # ── 展示辅助 ──

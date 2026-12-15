@@ -1,28 +1,74 @@
 {
-  "_schema": "v3.0",
+  "_schema": "v4",
   "meta": {
     "name": "无限制象棋",
-    "description": "标准中国象棋 · v3 单文件 SSOT：走法/胜负/回合/机制/效果/AI 全在此声明，改 JSON 即改玩法",
-    "version": "3.0.0"
+    "description": "标准中国象棋 · v4 开放原语：内核表达式 + defs 起始定义库（只含象棋所需语义）；改 JSON 即改玩法",
+    "version": "4.0.0"
   },
   "board": {
-    "size": [9, 10],
+    "size": [
+      9,
+      10
+    ],
     "river": {
       "enabled": true,
-      "between_rows": [4, 5],
+      "between_rows": [
+        4,
+        5
+      ],
       "text": "楚 河  漢 界"
     },
-    "palaces": {
-      "red": { "rect": [[3, 7], [5, 9]] },
-      "black": { "rect": [[3, 0], [5, 2]] }
-    },
     "regions": {
-      "palace_red": { "rect": [[3, 7], [5, 9]] },
-      "palace_black": { "rect": [[3, 0], [5, 2]] },
-      "red_half": { "rows": [5, 9] },
-      "black_half": { "rows": [0, 4] },
-      "river": { "rows": [4, 5] },
-      "col_4": { "cols": [4] }
+      "palace": {
+        "red": {
+          "rect": [
+            [
+              3,
+              7
+            ],
+            [
+              5,
+              9
+            ]
+          ]
+        },
+        "black": {
+          "rect": [
+            [
+              3,
+              0
+            ],
+            [
+              5,
+              2
+            ]
+          ]
+        }
+      },
+      "red_half": {
+        "rows": [
+          5,
+          9
+        ]
+      },
+      "black_half": {
+        "rows": [
+          0,
+          4
+        ]
+      },
+      "river": {
+        "rows": [
+          4,
+          5
+        ]
+      },
+      "col_4": {
+        "cols": [
+          4,
+          4
+        ]
+      }
     },
     "appearance": {
       "background_color": "#f0d9b5",
@@ -53,59 +99,1399 @@
         "board_size": "90vmin"
       },
       "decorations": {
-        "border": { "enabled": false, "thickness": 0.1, "color": null },
+        "border": {
+          "enabled": false,
+          "thickness": 0.1,
+          "color": null
+        },
         "custom_lines": [],
         "background_pattern": null
       }
     }
   },
+  "defs": {
+    "land_ok": {
+      "params": [
+        "land",
+        "pos"
+      ],
+      "doc": "落点规则：land=empty 只能落空 / enemy 只能吃敌 / any 空或敌（不能落己方）。返回布尔",
+      "body": {
+        "let": {
+          "bind": {
+            "t": {
+              "piece_at": {
+                "var": "pos"
+              }
+            }
+          },
+          "in": {
+            "if": [
+              {
+                "==": [
+                  {
+                    "var": "land"
+                  },
+                  "empty"
+                ]
+              },
+              {
+                "==": [
+                  {
+                    "var": "t"
+                  },
+                  null
+                ]
+              },
+              {
+                "if": [
+                  {
+                    "==": [
+                      {
+                        "var": "land"
+                      },
+                      "enemy"
+                    ]
+                  },
+                  {
+                    "if": [
+                      {
+                        "var": "t"
+                      },
+                      {
+                        "!=": [
+                          {
+                            "var": "t.side"
+                          },
+                          {
+                            "var": "side"
+                          }
+                        ]
+                      },
+                      false
+                    ]
+                  },
+                  {
+                    "if": [
+                      {
+                        "var": "t"
+                      },
+                      {
+                        "!=": [
+                          {
+                            "var": "t.side"
+                          },
+                          {
+                            "var": "side"
+                          }
+                        ]
+                      },
+                      true
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    "add_pos": {
+      "params": [
+        "a",
+        "b"
+      ],
+      "doc": "格坐标相加：[a.0+b.0, a.1+b.1]",
+      "body": [
+        {
+          "+": [
+            {
+              "var": "a.0"
+            },
+            {
+              "var": "b.0"
+            }
+          ]
+        },
+        {
+          "+": [
+            {
+              "var": "a.1"
+            },
+            {
+              "var": "b.1"
+            }
+          ]
+        }
+      ]
+    },
+    "move.jump": {
+      "params": [
+        "to",
+        "block",
+        "land",
+        "sym",
+        "when"
+      ],
+      "code": [
+        "when"
+      ],
+      "doc": "跳到相对偏移 to（可选 block 蹩腿格 / land 落点规则 / sym 对称展开 / when 附加条件）。返回落点列表",
+      "body": {
+        "let": {
+          "bind": {
+            "sp": {
+              "var": "self.position"
+            },
+            "shapes": {
+              "sym_expand": {
+                "to": {
+                  "var": "to"
+                },
+                "block": {
+                  "var": [
+                    "block",
+                    []
+                  ]
+                },
+                "sym": {
+                  "var": [
+                    "sym",
+                    "none"
+                  ]
+                }
+              }
+            }
+          },
+          "in": {
+            "filter": [
+              {
+                "map": [
+                  {
+                    "var": "shapes"
+                  },
+                  {
+                    "let": {
+                      "bind": {
+                        "d": {
+                          "var": "it"
+                        }
+                      },
+                      "in": {
+                        "let": {
+                          "bind": {
+                            "pos": {
+                              "add_pos": {
+                                "a": {
+                                  "var": "sp"
+                                },
+                                "b": {
+                                  "var": "d.to"
+                                }
+                              }
+                            },
+                            "hit": {
+                              "any": [
+                                {
+                                  "var": "d.block"
+                                },
+                                {
+                                  "piece_at": {
+                                    "add_pos": {
+                                      "a": {
+                                        "var": "sp"
+                                      },
+                                      "b": {
+                                        "var": "it"
+                                      }
+                                    }
+                                  }
+                                }
+                              ]
+                            }
+                          },
+                          "in": {
+                            "if": [
+                              {
+                                "var": "hit"
+                              },
+                              null,
+                              {
+                                "if": [
+                                  {
+                                    "in_bounds": {
+                                      "var": "pos"
+                                    }
+                                  },
+                                  {
+                                    "if": [
+                                      {
+                                        "land_ok": {
+                                          "land": {
+                                            "var": [
+                                              "land",
+                                              "any"
+                                            ]
+                                          },
+                                          "pos": {
+                                            "var": "pos"
+                                          }
+                                        }
+                                      },
+                                      {
+                                        "if": [
+                                          {
+                                            "apply": [
+                                              {
+                                                "var": "when"
+                                              },
+                                              {
+                                                "dest": {
+                                                  "var": "pos"
+                                                }
+                                              }
+                                            ]
+                                          },
+                                          {
+                                            "var": "pos"
+                                          },
+                                          null
+                                        ]
+                                      },
+                                      null
+                                    ]
+                                  },
+                                  null
+                                ]
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "!=": [
+                  {
+                    "var": "it"
+                  },
+                  null
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    "move.ray": {
+      "params": [
+        "dir",
+        "max",
+        "screens",
+        "land",
+        "sym",
+        "when"
+      ],
+      "code": [
+        "when"
+      ],
+      "doc": "沿方向射线走子：dir 方向 / max(-1 不限) / screens(0 直走；1 隔一子打) / land / sym / when。返回落点列表",
+      "body": {
+        "let": {
+          "bind": {
+            "sp": {
+              "var": "self.position"
+            },
+            "maxn": {
+              "if": [
+                {
+                  "<": [
+                    {
+                      "var": [
+                        "max",
+                        -1
+                      ]
+                    },
+                    0
+                  ]
+                },
+                null,
+                {
+                  "var": "max"
+                }
+              ]
+            },
+            "screens": {
+              "var": [
+                "screens",
+                0
+              ]
+            },
+            "land": {
+              "var": [
+                "land",
+                "any"
+              ]
+            },
+            "dirs": {
+              "sym_expand": {
+                "to": {
+                  "var": "dir"
+                },
+                "block": [],
+                "sym": {
+                  "var": [
+                    "sym",
+                    "none"
+                  ]
+                }
+              }
+            }
+          },
+          "in": {
+            "filter": [
+              {
+                "flatten": [
+                  {
+                    "map": [
+                      {
+                        "var": "dirs"
+                      },
+                      {
+                        "let": {
+                          "bind": {
+                            "dir": {
+                              "var": "it.to"
+                            }
+                          },
+                          "in": {
+                            "let": {
+                              "bind": {
+                                "cells": {
+                                  "ray": [
+                                    {
+                                      "var": "sp"
+                                    },
+                                    {
+                                      "var": "dir"
+                                    },
+                                    {
+                                      "var": "maxn"
+                                    }
+                                  ]
+                                },
+                                "hit": {
+                                  "find": [
+                                    {
+                                      "var": "cells"
+                                    },
+                                    {
+                                      "!=": [
+                                        {
+                                          "piece_at": {
+                                            "var": "it"
+                                          }
+                                        },
+                                        null
+                                      ]
+                                    }
+                                  ]
+                                }
+                              },
+                              "in": {
+                                "let": {
+                                  "bind": {
+                                    "after": {
+                                      "if": [
+                                        {
+                                          "!=": [
+                                            {
+                                              "var": "hit"
+                                            },
+                                            null
+                                          ]
+                                        },
+                                        {
+                                          "ray": [
+                                            {
+                                              "var": "hit"
+                                            },
+                                            {
+                                              "var": "dir"
+                                            },
+                                            {
+                                              "var": "maxn"
+                                            }
+                                          ]
+                                        },
+                                        []
+                                      ]
+                                    },
+                                    "first_after": {
+                                      "find": [
+                                        {
+                                          "var": "after"
+                                        },
+                                        {
+                                          "!=": [
+                                            {
+                                              "piece_at": {
+                                                "var": "it"
+                                              }
+                                            },
+                                            null
+                                          ]
+                                        }
+                                      ]
+                                    }
+                                  },
+                                  "in": {
+                                    "let": {
+                                      "bind": {
+                                        "cand": {
+                                          "if": [
+                                            {
+                                              "==": [
+                                                {
+                                                  "var": "screens"
+                                                },
+                                                0
+                                              ]
+                                            },
+                                            {
+                                              "var": "cells"
+                                            },
+                                            {
+                                              "concat": [
+                                                {
+                                                  "filter": [
+                                                    {
+                                                      "var": "after"
+                                                    },
+                                                    {
+                                                      "==": [
+                                                        {
+                                                          "piece_at": {
+                                                            "var": "it"
+                                                          }
+                                                        },
+                                                        null
+                                                      ]
+                                                    }
+                                                  ]
+                                                },
+                                                {
+                                                  "if": [
+                                                    {
+                                                      "==": [
+                                                        {
+                                                          "var": "first_after"
+                                                        },
+                                                        null
+                                                      ]
+                                                    },
+                                                    [],
+                                                    [
+                                                      {
+                                                        "var": "first_after"
+                                                      }
+                                                    ]
+                                                  ]
+                                                }
+                                              ]
+                                            }
+                                          ]
+                                        }
+                                      },
+                                      "in": {
+                                        "filter": [
+                                          {
+                                            "var": "cand"
+                                          },
+                                          {
+                                            "and": [
+                                              {
+                                                "land_ok": {
+                                                  "land": {
+                                                    "var": "land"
+                                                  },
+                                                  "pos": {
+                                                    "var": "it"
+                                                  }
+                                                }
+                                              },
+                                              {
+                                                "apply": [
+                                                  {
+                                                    "var": "when"
+                                                  },
+                                                  {
+                                                    "dest": {
+                                                      "var": "it"
+                                                    }
+                                                  }
+                                                ]
+                                              }
+                                            ]
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "!=": [
+                  {
+                    "var": "it"
+                  },
+                  null
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    "move.forward": {
+      "params": [
+        "steps",
+        "land",
+        "when"
+      ],
+      "code": [
+        "when"
+      ],
+      "doc": "按阵营方向前进 steps 格（order 第一方 y−，另一方 y+）；路径须畅通；land / when 同 move.jump",
+      "body": {
+        "let": {
+          "bind": {
+            "sp": {
+              "var": "self.position"
+            },
+            "n": {
+              "var": [
+                "steps",
+                1
+              ]
+            },
+            "dy": {
+              "if": [
+                {
+                  "==": [
+                    {
+                      "var": "self.side"
+                    },
+                    {
+                      "index": [
+                        {
+                          "var": "game.sides"
+                        },
+                        0
+                      ]
+                    }
+                  ]
+                },
+                -1,
+                1
+              ]
+            }
+          },
+          "in": {
+            "let": {
+              "bind": {
+                "path": {
+                  "map": [
+                    {
+                      "range": [
+                        1,
+                        {
+                          "+": [
+                            {
+                              "var": "n"
+                            },
+                            1
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "add_pos": {
+                        "a": {
+                          "var": "sp"
+                        },
+                        "b": [
+                          0,
+                          {
+                            "*": [
+                              {
+                                "var": "it"
+                              },
+                              {
+                                "var": "dy"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              },
+              "in": {
+                "let": {
+                  "bind": {
+                    "mid": {
+                      "if": [
+                        {
+                          "==": [
+                            {
+                              "var": "n"
+                            },
+                            1
+                          ]
+                        },
+                        [],
+                        {
+                          "slice": [
+                            {
+                              "var": "path"
+                            },
+                            0,
+                            -1
+                          ]
+                        }
+                      ]
+                    },
+                    "last": {
+                      "index": [
+                        {
+                          "var": "path"
+                        },
+                        -1
+                      ]
+                    }
+                  },
+                  "in": {
+                    "if": [
+                      {
+                        "all": [
+                          {
+                            "var": "mid"
+                          },
+                          {
+                            "and": [
+                              {
+                                "in_bounds": {
+                                  "var": "it"
+                                }
+                              },
+                              {
+                                "==": [
+                                  {
+                                    "piece_at": {
+                                      "var": "it"
+                                    }
+                                  },
+                                  null
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "if": [
+                          {
+                            "in_bounds": {
+                              "var": "last"
+                            }
+                          },
+                          {
+                            "if": [
+                              {
+                                "land_ok": {
+                                  "land": {
+                                    "var": [
+                                      "land",
+                                      "any"
+                                    ]
+                                  },
+                                  "pos": {
+                                    "var": "last"
+                                  }
+                                }
+                              },
+                              {
+                                "if": [
+                                  {
+                                    "apply": [
+                                      {
+                                        "var": "when"
+                                      },
+                                      {
+                                        "dest": {
+                                          "var": "last"
+                                        }
+                                      }
+                                    ]
+                                  },
+                                  [
+                                    {
+                                      "var": "last"
+                                    }
+                                  ],
+                                  []
+                                ]
+                              },
+                              []
+                            ]
+                          },
+                          []
+                        ]
+                      },
+                      []
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "move.place_empty": {
+      "params": [],
+      "doc": "棋盘上所有空格（落子类玩法的落点）",
+      "body": {
+        "filter": [
+          {
+            "region": "board"
+          },
+          {
+            "==": [
+              {
+                "piece_at": {
+                  "var": "it"
+                }
+              },
+              null
+            ]
+          }
+        ]
+      }
+    },
+    "crossed_river": {
+      "params": [
+        "pos",
+        "side"
+      ],
+      "doc": "pos 是否已过河（相对 side：order 第一方 y<river_line，另一方 y>=river_line）。side 缺省取当前求值方",
+      "body": {
+        "let": {
+          "bind": {
+            "s": {
+              "var": "side"
+            },
+            "y": {
+              "var": "pos.1"
+            },
+            "line": {
+              "var": "board.river_line"
+            }
+          },
+          "in": {
+            "if": [
+              {
+                "==": [
+                  {
+                    "var": "s"
+                  },
+                  {
+                    "index": [
+                      {
+                        "var": "game.sides"
+                      },
+                      0
+                    ]
+                  }
+                ]
+              },
+              {
+                "<": [
+                  {
+                    "var": "y"
+                  },
+                  {
+                    "var": "line"
+                  }
+                ]
+              },
+              {
+                ">=": [
+                  {
+                    "var": "y"
+                  },
+                  {
+                    "var": "line"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    "in_check": {
+      "params": [
+        "s"
+      ],
+      "doc": "s 方的将帅是否正被将军（敌方任一枚棋子的落点含将帅格，或双方将帅照面）。返回布尔",
+      "body": {
+        "let": {
+          "bind": {
+            "king": {
+              "find": [
+                {
+                  "var": "pieces"
+                },
+                {
+                  "and": [
+                    {
+                      "var": "it.attrs.is_king"
+                    },
+                    {
+                      "==": [
+                        {
+                          "var": "it.side"
+                        },
+                        {
+                          "var": "s"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "in": {
+            "if": [
+              {
+                "==": [
+                  {
+                    "var": "king"
+                  },
+                  null
+                ]
+              },
+              false,
+              {
+                "or": [
+                  {
+                    "any": [
+                      {
+                        "filter": [
+                          {
+                            "var": "pieces"
+                          },
+                          {
+                            "!=": [
+                              {
+                                "var": "it.side"
+                              },
+                              {
+                                "var": "s"
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "in": [
+                          {
+                            "var": "king.position"
+                          },
+                          {
+                            "legal_moves": {
+                              "var": "it"
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "facing": {
+                      "side": {
+                        "var": "s"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    "facing": {
+      "params": [
+        "side"
+      ],
+      "doc": "side 方的将帅是否与对方将帅同列且中间无子（飞将/照面）",
+      "body": {
+        "let": {
+          "bind": {
+            "gk": {
+              "find": [
+                {
+                  "var": "pieces"
+                },
+                {
+                  "and": [
+                    {
+                      "var": "it.attrs.is_king"
+                    },
+                    {
+                      "==": [
+                        {
+                          "var": "it.side"
+                        },
+                        {
+                          "var": "side"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "ok": {
+              "find": [
+                {
+                  "var": "pieces"
+                },
+                {
+                  "and": [
+                    {
+                      "var": "it.attrs.is_king"
+                    },
+                    {
+                      "!=": [
+                        {
+                          "var": "it.side"
+                        },
+                        {
+                          "var": "side"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "in": {
+            "if": [
+              {
+                "or": [
+                  {
+                    "==": [
+                      {
+                        "var": "gk"
+                      },
+                      null
+                    ]
+                  },
+                  {
+                    "==": [
+                      {
+                        "var": "ok"
+                      },
+                      null
+                    ]
+                  }
+                ]
+              },
+              false,
+              {
+                "if": [
+                  {
+                    "!=": [
+                      {
+                        "var": "gk.position.0"
+                      },
+                      {
+                        "var": "ok.position.0"
+                      }
+                    ]
+                  },
+                  false,
+                  {
+                    "let": {
+                      "bind": {
+                        "gx": {
+                          "var": "gk.position.0"
+                        },
+                        "y1": {
+                          "min": [
+                            {
+                              "var": "gk.position.1"
+                            },
+                            {
+                              "var": "ok.position.1"
+                            }
+                          ]
+                        },
+                        "y2": {
+                          "max": [
+                            {
+                              "var": "gk.position.1"
+                            },
+                            {
+                              "var": "ok.position.1"
+                            }
+                          ]
+                        }
+                      },
+                      "in": {
+                        "==": [
+                          {
+                            "count": [
+                              {
+                                "var": "pieces"
+                              },
+                              {
+                                "and": [
+                                  {
+                                    "==": [
+                                      {
+                                        "var": "it.position.0"
+                                      },
+                                      {
+                                        "var": "gx"
+                                      }
+                                    ]
+                                  },
+                                  {
+                                    ">": [
+                                      {
+                                        "var": "it.position.1"
+                                      },
+                                      {
+                                        "var": "y1"
+                                      }
+                                    ]
+                                  },
+                                  {
+                                    "<": [
+                                      {
+                                        "var": "it.position.1"
+                                      },
+                                      {
+                                        "var": "y2"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          },
+                          0
+                        ]
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    "side_alive": {
+      "params": [
+        "side"
+      ],
+      "doc": "side 方的将帅（attrs.is_king）是否还活着",
+      "body": {
+        "any": [
+          {
+            "var": "pieces"
+          },
+          {
+            "and": [
+              {
+                "var": "it.attrs.is_king"
+              },
+              {
+                "==": [
+                  {
+                    "var": "it.side"
+                  },
+                  {
+                    "var": "side"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "has_safe_move": {
+      "params": [
+        "s"
+      ],
+      "doc": "s 方是否至少有一个「走完后己方将帅不被将军」的动作（与送将禁手开关无关，供将死/困毙判定）",
+      "body": {
+        "any": [
+          {
+            "candidate_actions": {
+              "var": "s"
+            }
+          },
+          {
+            "not": {
+              "simulate": [
+                {
+                  "var": "it"
+                },
+                {
+                  "in_check": {
+                    "s": {
+                      "var": "s"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "checkmate": {
+      "params": [
+        "s"
+      ],
+      "doc": "s 方被将死：正被将军且没有任何能解将的动作",
+      "body": {
+        "and": [
+          {
+            "in_check": {
+              "s": {
+                "var": "s"
+              }
+            }
+          },
+          {
+            "not": {
+              "has_safe_move": {
+                "s": {
+                  "var": "s"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "stalemate": {
+      "params": [
+        "s"
+      ],
+      "doc": "s 方被困毙：未被将军、尚有棋子，但没有任何不送将的动作",
+      "body": {
+        "and": [
+          {
+            "not": {
+              "in_check": {
+                "s": {
+                  "var": "s"
+                }
+              }
+            }
+          },
+          {
+            "any": [
+              {
+                "var": "pieces"
+              },
+              {
+                "==": [
+                  {
+                    "var": "it.side"
+                  },
+                  {
+                    "var": "s"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "not": {
+              "has_safe_move": {
+                "s": {
+                  "var": "s"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "self_check_guard": {
+      "params": [],
+      "doc": "送将禁手开关（特性开关写成定义：把 body 改成 true/false 即可切换）",
+      "body": false
+    },
+    "keeps_safe": {
+      "params": [
+        "action"
+      ],
+      "doc": "走完 action 之后，当前求值方（side）的将帅是否安全（用 simulate 推演）",
+      "body": {
+        "not": {
+          "simulate": [
+            {
+              "var": "action"
+            },
+            {
+              "in_check": {
+                "s": {
+                  "var": "side"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "guard_ok": {
+      "params": [
+        "action"
+      ],
+      "doc": "turn.legal 用：送将禁手开启时要求走完己方将帅安全；关闭时一律放行",
+      "body": {
+        "if": [
+          {
+            "self_check_guard": {}
+          },
+          {
+            "keeps_safe": {
+              "action": {
+                "var": "action"
+              }
+            }
+          },
+          true
+        ]
+      }
+    }
+  },
   "pieces": {
     "general": {
-      "labels": { "red": "帥", "black": "將" },
-      "attributes": { "is_king": true },
+      "labels": {
+        "red": "帥",
+        "black": "將"
+      },
+      "attrs": {
+        "is_king": true
+      },
+      "value": 10000,
       "moves": [
         {
           "move.jump": {
-            "to": [0, 1],
+            "to": [
+              0,
+              1
+            ],
             "land": "any",
             "sym": "rotate4",
             "when": [
-              { "cond.in_region": { "pos": "$dest", "region": "$palace" } }
+              {
+                "in_region": {
+                  "pos": {
+                    "var": "dest"
+                  },
+                  "name": "palace"
+                }
+              }
             ]
           }
         }
       ]
     },
     "advisor": {
-      "labels": { "red": "仕", "black": "士" },
+      "labels": {
+        "red": "仕",
+        "black": "士"
+      },
+      "value": 200,
       "moves": [
         {
           "move.jump": {
-            "to": [1, 1],
+            "to": [
+              1,
+              1
+            ],
             "land": "any",
             "sym": "rotate4",
             "when": [
-              { "cond.in_region": { "pos": "$dest", "region": "$palace" } }
+              {
+                "in_region": {
+                  "pos": {
+                    "var": "dest"
+                  },
+                  "name": "palace"
+                }
+              }
             ]
           }
         }
       ]
     },
     "elephant": {
-      "labels": { "red": "相", "black": "象" },
+      "labels": {
+        "red": "相",
+        "black": "象"
+      },
+      "value": 200,
       "moves": [
         {
           "move.jump": {
-            "to": [2, 2],
-            "block": [[1, 1]],
+            "to": [
+              2,
+              2
+            ],
+            "block": [
+              [
+                1,
+                1
+              ]
+            ],
             "land": "any",
             "sym": "rotate4",
             "when": [
               {
-                "cond.not": {
-                  "conditions": [
-                    { "cond.crossed_river": { "pos": "$dest" } }
-                  ]
+                "not": {
+                  "crossed_river": {
+                    "pos": {
+                      "var": "dest"
+                    }
+                  }
                 }
               }
             ]
@@ -114,12 +1500,24 @@
       ]
     },
     "horse": {
-      "labels": { "red": "馬", "black": "馬" },
+      "labels": {
+        "red": "馬",
+        "black": "馬"
+      },
+      "value": 400,
       "moves": [
         {
           "move.jump": {
-            "to": [1, 2],
-            "block": [[0, 1]],
+            "to": [
+              1,
+              2
+            ],
+            "block": [
+              [
+                0,
+                1
+              ]
+            ],
             "land": "any",
             "sym": "rotate4_mirror"
           }
@@ -127,11 +1525,18 @@
       ]
     },
     "chariot": {
-      "labels": { "red": "車", "black": "車" },
+      "labels": {
+        "red": "車",
+        "black": "車"
+      },
+      "value": 900,
       "moves": [
         {
           "move.ray": {
-            "dir": [1, 0],
+            "dir": [
+              1,
+              0
+            ],
             "max": -1,
             "screens": 0,
             "land": "any",
@@ -141,11 +1546,18 @@
       ]
     },
     "cannon": {
-      "labels": { "red": "炮", "black": "砲" },
+      "labels": {
+        "red": "炮",
+        "black": "砲"
+      },
+      "value": 450,
       "moves": [
         {
           "move.ray": {
-            "dir": [1, 0],
+            "dir": [
+              1,
+              0
+            ],
             "max": -1,
             "screens": 0,
             "land": "empty",
@@ -154,7 +1566,10 @@
         },
         {
           "move.ray": {
-            "dir": [1, 0],
+            "dir": [
+              1,
+              0
+            ],
             "max": -1,
             "screens": 1,
             "land": "enemy",
@@ -164,16 +1579,33 @@
       ]
     },
     "soldier": {
-      "labels": { "red": "兵", "black": "卒" },
+      "labels": {
+        "red": "兵",
+        "black": "卒"
+      },
+      "value": 100,
       "moves": [
-        { "move.forward": { "steps": 1 } },
+        {
+          "move.forward": {
+            "steps": 1
+          }
+        },
         {
           "move.jump": {
-            "to": [1, 0],
+            "to": [
+              1,
+              0
+            ],
             "land": "any",
             "sym": "mirror_x",
             "when": [
-              { "cond.crossed_river": { "pos": "$self" } }
+              {
+                "crossed_river": {
+                  "pos": {
+                    "var": "self.position"
+                  }
+                }
+              }
             ]
           }
         }
@@ -182,99 +1614,375 @@
   },
   "setup": {
     "pieces": [
-      { "id": "b_chariot_1", "type": "chariot", "side": "black", "position": [0, 0] },
-      { "id": "b_horse_1", "type": "horse", "side": "black", "position": [1, 0] },
-      { "id": "b_elephant_1", "type": "elephant", "side": "black", "position": [2, 0] },
-      { "id": "b_advisor_1", "type": "advisor", "side": "black", "position": [3, 0] },
-      { "id": "b_general", "type": "general", "side": "black", "position": [4, 0] },
-      { "id": "b_advisor_2", "type": "advisor", "side": "black", "position": [5, 0] },
-      { "id": "b_elephant_2", "type": "elephant", "side": "black", "position": [6, 0] },
-      { "id": "b_horse_2", "type": "horse", "side": "black", "position": [7, 0] },
-      { "id": "b_chariot_2", "type": "chariot", "side": "black", "position": [8, 0] },
-      { "id": "b_cannon_1", "type": "cannon", "side": "black", "position": [1, 2] },
-      { "id": "b_cannon_2", "type": "cannon", "side": "black", "position": [7, 2] },
-      { "id": "b_soldier_1", "type": "soldier", "side": "black", "position": [0, 3] },
-      { "id": "b_soldier_2", "type": "soldier", "side": "black", "position": [2, 3] },
-      { "id": "b_soldier_3", "type": "soldier", "side": "black", "position": [4, 3] },
-      { "id": "b_soldier_4", "type": "soldier", "side": "black", "position": [6, 3] },
-      { "id": "b_soldier_5", "type": "soldier", "side": "black", "position": [8, 3] },
-      { "id": "r_chariot_1", "type": "chariot", "side": "red", "position": [0, 9] },
-      { "id": "r_horse_1", "type": "horse", "side": "red", "position": [1, 9] },
-      { "id": "r_elephant_1", "type": "elephant", "side": "red", "position": [2, 9] },
-      { "id": "r_advisor_1", "type": "advisor", "side": "red", "position": [3, 9] },
-      { "id": "r_general", "type": "general", "side": "red", "position": [4, 9] },
-      { "id": "r_advisor_2", "type": "advisor", "side": "red", "position": [5, 9] },
-      { "id": "r_elephant_2", "type": "elephant", "side": "red", "position": [6, 9] },
-      { "id": "r_horse_2", "type": "horse", "side": "red", "position": [7, 9] },
-      { "id": "r_chariot_2", "type": "chariot", "side": "red", "position": [8, 9] },
-      { "id": "r_cannon_1", "type": "cannon", "side": "red", "position": [1, 7] },
-      { "id": "r_cannon_2", "type": "cannon", "side": "red", "position": [7, 7] },
-      { "id": "r_soldier_1", "type": "soldier", "side": "red", "position": [0, 6] },
-      { "id": "r_soldier_2", "type": "soldier", "side": "red", "position": [2, 6] },
-      { "id": "r_soldier_3", "type": "soldier", "side": "red", "position": [4, 6] },
-      { "id": "r_soldier_4", "type": "soldier", "side": "red", "position": [6, 6] },
-      { "id": "r_soldier_5", "type": "soldier", "side": "red", "position": [8, 6] }
+      {
+        "id": "b_chariot_1",
+        "type": "chariot",
+        "side": "black",
+        "position": [
+          0,
+          0
+        ]
+      },
+      {
+        "id": "b_horse_1",
+        "type": "horse",
+        "side": "black",
+        "position": [
+          1,
+          0
+        ]
+      },
+      {
+        "id": "b_elephant_1",
+        "type": "elephant",
+        "side": "black",
+        "position": [
+          2,
+          0
+        ]
+      },
+      {
+        "id": "b_advisor_1",
+        "type": "advisor",
+        "side": "black",
+        "position": [
+          3,
+          0
+        ]
+      },
+      {
+        "id": "b_general",
+        "type": "general",
+        "side": "black",
+        "position": [
+          4,
+          0
+        ]
+      },
+      {
+        "id": "b_advisor_2",
+        "type": "advisor",
+        "side": "black",
+        "position": [
+          5,
+          0
+        ]
+      },
+      {
+        "id": "b_elephant_2",
+        "type": "elephant",
+        "side": "black",
+        "position": [
+          6,
+          0
+        ]
+      },
+      {
+        "id": "b_horse_2",
+        "type": "horse",
+        "side": "black",
+        "position": [
+          7,
+          0
+        ]
+      },
+      {
+        "id": "b_chariot_2",
+        "type": "chariot",
+        "side": "black",
+        "position": [
+          8,
+          0
+        ]
+      },
+      {
+        "id": "b_cannon_1",
+        "type": "cannon",
+        "side": "black",
+        "position": [
+          1,
+          2
+        ]
+      },
+      {
+        "id": "b_cannon_2",
+        "type": "cannon",
+        "side": "black",
+        "position": [
+          7,
+          2
+        ]
+      },
+      {
+        "id": "b_soldier_1",
+        "type": "soldier",
+        "side": "black",
+        "position": [
+          0,
+          3
+        ]
+      },
+      {
+        "id": "b_soldier_2",
+        "type": "soldier",
+        "side": "black",
+        "position": [
+          2,
+          3
+        ]
+      },
+      {
+        "id": "b_soldier_3",
+        "type": "soldier",
+        "side": "black",
+        "position": [
+          4,
+          3
+        ]
+      },
+      {
+        "id": "b_soldier_4",
+        "type": "soldier",
+        "side": "black",
+        "position": [
+          6,
+          3
+        ]
+      },
+      {
+        "id": "b_soldier_5",
+        "type": "soldier",
+        "side": "black",
+        "position": [
+          8,
+          3
+        ]
+      },
+      {
+        "id": "r_chariot_1",
+        "type": "chariot",
+        "side": "red",
+        "position": [
+          0,
+          9
+        ]
+      },
+      {
+        "id": "r_horse_1",
+        "type": "horse",
+        "side": "red",
+        "position": [
+          1,
+          9
+        ]
+      },
+      {
+        "id": "r_elephant_1",
+        "type": "elephant",
+        "side": "red",
+        "position": [
+          2,
+          9
+        ]
+      },
+      {
+        "id": "r_advisor_1",
+        "type": "advisor",
+        "side": "red",
+        "position": [
+          3,
+          9
+        ]
+      },
+      {
+        "id": "r_general",
+        "type": "general",
+        "side": "red",
+        "position": [
+          4,
+          9
+        ]
+      },
+      {
+        "id": "r_advisor_2",
+        "type": "advisor",
+        "side": "red",
+        "position": [
+          5,
+          9
+        ]
+      },
+      {
+        "id": "r_elephant_2",
+        "type": "elephant",
+        "side": "red",
+        "position": [
+          6,
+          9
+        ]
+      },
+      {
+        "id": "r_horse_2",
+        "type": "horse",
+        "side": "red",
+        "position": [
+          7,
+          9
+        ]
+      },
+      {
+        "id": "r_chariot_2",
+        "type": "chariot",
+        "side": "red",
+        "position": [
+          8,
+          9
+        ]
+      },
+      {
+        "id": "r_cannon_1",
+        "type": "cannon",
+        "side": "red",
+        "position": [
+          1,
+          7
+        ]
+      },
+      {
+        "id": "r_cannon_2",
+        "type": "cannon",
+        "side": "red",
+        "position": [
+          7,
+          7
+        ]
+      },
+      {
+        "id": "r_soldier_1",
+        "type": "soldier",
+        "side": "red",
+        "position": [
+          0,
+          6
+        ]
+      },
+      {
+        "id": "r_soldier_2",
+        "type": "soldier",
+        "side": "red",
+        "position": [
+          2,
+          6
+        ]
+      },
+      {
+        "id": "r_soldier_3",
+        "type": "soldier",
+        "side": "red",
+        "position": [
+          4,
+          6
+        ]
+      },
+      {
+        "id": "r_soldier_4",
+        "type": "soldier",
+        "side": "red",
+        "position": [
+          6,
+          6
+        ]
+      },
+      {
+        "id": "r_soldier_5",
+        "type": "soldier",
+        "side": "red",
+        "position": [
+          8,
+          6
+        ]
+      }
     ]
   },
   "turn": {
-    "order": ["red", "black"],
+    "order": [
+      "red",
+      "black"
+    ],
     "first": "red",
-    "action_points": {
-      "per_turn": 1,
-      "random": null,
-      "allow_zero": false
-    },
-    "rules": [
-      { "turn.alternating": { "order": ["red", "black"], "first": "red" } },
-      { "turn.action_points": { "per_turn": 1, "random": null, "allow_zero": false } }
-    ]
+    "action_points": 1,
+    "legal": {
+      "guard_ok": {
+        "action": {
+          "var": "action"
+        }
+      }
+    }
   },
   "goal": {
     "win": [
-      {
-        "id": "general_captured",
-        "display": "吃掉对方将帅",
-        "priority": 2,
-        "for": "$side",
-        "achieve": {
-          "pattern": "eliminate",
-          "select": {
-            "select": "pieces",
-            "where": [ { "cond.is_type": { "type": "general" } } ]
-          },
-          "of_side": "$opponent"
-        }
-      },
       {
         "id": "checkmate",
         "display": "将死对方",
         "priority": 1,
         "for": "$side",
-        "achieve": { "pattern": "checkmate", "side": "$opponent" }
+        "when": {
+          "checkmate": {
+            "s": {
+              "var": "opponent"
+            }
+          }
+        }
+      },
+      {
+        "id": "general_captured",
+        "display": "吃掉对方将帅",
+        "priority": 2,
+        "for": "$side",
+        "when": {
+          "not": {
+            "side_alive": {
+              "side": {
+                "var": "opponent"
+              }
+            }
+          }
+        }
       },
       {
         "id": "stalemate",
         "display": "困毙对方",
         "priority": 3,
         "for": "$side",
-        "achieve": { "pattern": "stalemate", "side": "$opponent" }
+        "when": {
+          "stalemate": {
+            "s": {
+              "var": "opponent"
+            }
+          }
+        }
       }
     ],
     "lose": [],
     "draw": []
   },
-  "mechanisms": [
-    { "id": "self_check_guard", "kind": "mech.self_check_guard", "enabled": false },
-    { "id": "flying_general", "kind": "mech.flying_general", "enabled": true }
-  ],
   "effects": [],
   "ai": {
     "difficulty": "medium",
     "human_side": "red",
     "levels": {
-      "easy": { "depth": 2, "randomness": 0.3 },
-      "medium": { "depth": 3, "randomness": 0.1 },
-      "hard": { "depth": 4, "randomness": 0.0 }
+      "easy": {
+        "depth": 2,
+        "randomness": 0.3
+      },
+      "medium": {
+        "depth": 3,
+        "randomness": 0.1
+      },
+      "hard": {
+        "depth": 4,
+        "randomness": 0.0
+      }
     },
     "personality": {
       "type": "normal",
@@ -284,6 +1992,134 @@
       "depth_override": null,
       "value_biases": {},
       "custom_prompt": null
+    },
+    "eval": {
+      "sum": [
+        {
+          "var": "pieces"
+        },
+        {
+          "*": [
+            {
+              "if": [
+                {
+                  "==": [
+                    {
+                      "var": "it.side"
+                    },
+                    {
+                      "var": "side"
+                    }
+                  ]
+                },
+                1,
+                -1
+              ]
+            },
+            {
+              "+": [
+                {
+                  "var": "it.attrs.value"
+                },
+                {
+                  "if": [
+                    {
+                      "and": [
+                        {
+                          "==": [
+                            {
+                              "var": "it.type"
+                            },
+                            "soldier"
+                          ]
+                        },
+                        {
+                          "if": [
+                            {
+                              "==": [
+                                {
+                                  "var": "it.side"
+                                },
+                                {
+                                  "index": [
+                                    {
+                                      "var": "game.sides"
+                                    },
+                                    0
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "<": [
+                                {
+                                  "var": "it.position.1"
+                                },
+                                {
+                                  "var": "board.river_line"
+                                }
+                              ]
+                            },
+                            {
+                              ">=": [
+                                {
+                                  "var": "it.position.1"
+                                },
+                                {
+                                  "var": "board.river_line"
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    30,
+                    0
+                  ]
+                },
+                {
+                  "if": [
+                    {
+                      "in": [
+                        {
+                          "var": "it.type"
+                        },
+                        [
+                          "chariot",
+                          "horse",
+                          "cannon"
+                        ]
+                      ]
+                    },
+                    {
+                      "*": [
+                        {
+                          "-": [
+                            3.5,
+                            {
+                              "abs": {
+                                "-": [
+                                  {
+                                    "var": "it.position.0"
+                                  },
+                                  4
+                                ]
+                              }
+                            }
+                          ]
+                        },
+                        2
+                      ]
+                    },
+                    0
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
     }
   }
 }

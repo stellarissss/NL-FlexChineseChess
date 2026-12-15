@@ -261,14 +261,19 @@ def migrate(configs_dir: Path, state_path: Path) -> Dict[str, Any]:
 
 # ── 旧引擎对照（--verify）───────────────────────────────────────────────
 def load_head_rule_engine():
-    """从基线提交加载 v2 RuleEngine（exec 独立模块，不污染 sys.modules）。"""
+    """从基线提交（固定 ref = BASELINE_REF，不随 HEAD 前进而失效）加载 v2 RuleEngine。
+
+    ENG-P0-007 起 games/xiangqi/rule_engine.py 已从工作区/HEAD 删除，
+    只能从历史提交 c97d376 取；本函数用的正是这个固定 ref。
+    """
     import types
     text = git_show("games/xiangqi/rule_engine.py")
     if text is None:
-        return None, "HEAD 中找不到 rule_engine.py"
+        return None, f"{BASELINE_REF} 中找不到 rule_engine.py"
     mod = types.ModuleType("v2_rule_engine_baseline")
     try:
-        exec(compile(text, "HEAD:games/xiangqi/rule_engine.py", "exec"), mod.__dict__)
+        exec(compile(text, f"{BASELINE_REF}:games/xiangqi/rule_engine.py", "exec"),
+             mod.__dict__)
     except Exception as e:                            # pragma: no cover
         return None, f"加载 v2 RuleEngine 失败: {e}"
     return mod.RuleEngine, ""
@@ -277,7 +282,13 @@ def load_head_rule_engine():
 def verify(migrated: dict, configs_dir: Path, state_path: Path) -> Dict[str, Any]:
     from core.compiler import compile_game
     sys.path.insert(0, str(ROOT / "games/xiangqi"))
-    from v3 import PrimitiveVM                        # noqa: E402
+    try:
+        from v3 import PrimitiveVM                    # noqa: E402
+    except Exception as e:
+        # ENG-P0-007：games/xiangqi/v3/（原生 v3 运行时）已随 v4 清理删除。
+        # 本函数只服务历史存档；等价核对请用 tools/verify_v2_baseline.py。
+        return {"ok": False,
+                "reason": f"v3 运行时已删除（v4 起由 tools/verify_v2_baseline.py 取代）：{e}"}
 
     result = compile_game(migrated, "xiangqi")
     if not result.ok:

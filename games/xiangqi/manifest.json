@@ -1,15 +1,15 @@
 {
   "id": "xiangqi",
   "name": "无限制象棋",
-  "description": "中国象棋 · v3 JSON 原语系统（单一 game.json SSOT · 改 JSON 即改玩法）",
+  "description": "中国象棋 · v4 开放原语系统（单一 game.json SSOT：内核表达式 + defs 起始定义库）",
   "interaction": "move",
-  "config_files": ["board", "pieces_red", "pieces_black", "rules", "ui_config"],
-  "schema": "v3.0",
+  "config_files": ["ui_config"],
+  "schema": "v4",
   "rules_file": "game.json",
-  "compiler": "core/compiler",
+  "compiler": "core/lang",
   "engine_api": "Engine",
   "author": "ChessSage",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "width": 9,
   "height": 10
 }

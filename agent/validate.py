@@ -184,159 +184,16 @@ def check_rules_contract(build: Build, game_id: str) -> List[str]:
     return errs
 
 
-def check_mechanism_contract(build: Build, game_id: str) -> List[str]:
-    """机制条目契约 + 作用域一致性（2026-11-07 /chess1 实案）。
-
-    两类静默失效，静态校验原先完全看不见：
-      · AI 注入 move_limits 条目时只写 remaining_moves，而机制引擎
-        _find_active_mechanism 按 item["remaining"] != 0 判激活 →
-        条目永远「未激活」，回合照常切换，功能 0% 生效、控制台零报错。
-      · 指令「让我一回合动两次」（单方）被实现成红黑双方都注入，
-        作用域放大一倍，等于需求没实现。
-    """
-    errs: List[str] = []
-    gdir = build.root / "games" / game_id
-    ip = gdir / "configs" / "initial" / "board_state.json"
-    rp = gdir / "configs" / "rules.json"
-    if not ip.exists():
-        return errs
-    try:
-        init = json.loads(ip.read_text(encoding="utf-8"))
-    except Exception as e:
-        return [f"initial/board_state.json 解析失败: {e}"]
-    limits = ((init.get("mechanisms") or {}).get("move_limits")) or []
-    if not isinstance(limits, list) or not limits:
-        return errs
-
-    # 机制引擎是否已兼容 remaining_moves（避免误伤已正确改造的构建）。
-    # 只看 _find_active_mechanism 的函数体：文件其它地方（post_move 记账）
-    # 本来就含这个词，用整文件判断会误放行「筛选器没改」的坏构建。
-    mech_py = gdir / "mechanism_engine.py"
-    compat = False
-    if mech_py.exists():
-        try:
-            src = mech_py.read_text(encoding="utf-8")
-            i = src.find("def _find_active_mechanism")
-            if i >= 0:
-                j = src.find("\n    def ", i + 10)
-                body = src[i:(j if j > 0 else i + 1200)]
-                compat = "remaining_moves" in body
-        except Exception:
-            compat = False
-    for it in limits:
-        if not isinstance(it, dict) or "limit" not in it:
-            continue
-        if "remaining" not in it and not compat:
-            errs.append(
-                f'move_limits 条目(side={it.get("side")}) 缺 remaining 字段：'
-                f'机制引擎 _find_active_mechanism 按它判激活，只写 remaining_moves '
-                f'会让机制永远不触发（配置在、校验过、玩家一步就换边）。'
-                f'补 remaining，或让机制引擎兼容 remaining_moves。')
-            break
-
-    # 作用域一致性：rules.moves_per_turn_sides 与初始局面里的 side 集合必须一致
-    if rp.exists():
-        try:
-            rules = json.loads(rp.read_text(encoding="utf-8"))
-        except Exception:
-            rules = {}
-        declared = rules.get("moves_per_turn_sides")
-        if isinstance(declared, list) and declared:
-            actual = sorted({x.get("side") for x in limits
-                             if isinstance(x, dict) and x.get("side")})
-            if actual and sorted(declared) != actual:
-                errs.append(
-                    f'作用域不一致：rules.moves_per_turn_sides={sorted(declared)}，'
-                    f'但初始局面 move_limits 作用于 {actual}。'
-                    f'「让我 / 我方」是单方需求，别把双方都写进去。')
-    return errs
-
-
-def check_turn_rhythm_contract(build: Build, game_id: str) -> List[str]:
-    """回合节奏契约（2026-11-08 /chess1 实案）。
-
-    三类静默失效，普通语法/配置校验完全看不见：
-      · 随机步数预算只影响「是否换手」，不参与 apply_action 落子门禁 →
-        allowed=0 时仍有几十个合法走法能落子，0 步架空形同虚设。
-      · 掷骰散落在 roll / consume / ai_action 多处，current_turn 与预算
-        不同步 → 玩家被连续架空、AI 一回合无限连走、对局突然结束。
-      · _find_active_mechanism 被回退成只认 remaining → 老机制的
-        remaining_moves 条目永远判未激活（2026-11-07 已修，禁止回退）。
-    """
-    errs: List[str] = []
-    gdir = build.root / "games" / game_id
-    ep = gdir / "engine.py"
-    mp = gdir / "mechanism_engine.py"
-    rp = gdir / "configs" / "rules.json"
-    if not ep.exists():
-        return errs
-    try:
-        esrc = ep.read_text(encoding="utf-8")
-    except Exception:
-        return errs
-
-    # ① remaining_moves 兼容禁止回退（无论当前有没有 move_limits 条目）
-    if mp.exists():
-        try:
-            import re
-            msrc = mp.read_text(encoding="utf-8")
-            i = msrc.find("def _find_active_mechanism")
-            if i >= 0:
-                j = msrc.find("\n    def ", i + 10)
-                body = msrc[i:(j if j > 0 else i + 1200)]
-                code = "\n".join(ln.split("#")[0] for ln in body.splitlines())
-                # 必须是真的取值表达式：只在 docstring / 注释里提到不算兼容，
-                # 否则「把兼容代码删了、说明文字还在」也能骗过校验。
-                uses = re.search(
-                    r"""\.get\(\s*['"]remaining_moves['"]|\[\s*['"]remaining_moves['"]\s*\]""",
-                    code)
-                if not uses:
-                    errs.append(
-                        "mechanism_engine._find_active_mechanism 未兼容 remaining_moves："
-                        "move_limits 按 remaining_moves 记账时会永远判未激活"
-                        "（2026-11-07 /chess1 实案，禁止把兼容逻辑改回去）。")
-        except Exception:
-            pass
-
-    # ② 启用随机/变步数时，引擎必须实现回合调度契约
-    enabled = False
-    if rp.exists():
-        try:
-            r = json.loads(rp.read_text(encoding="utf-8"))
-            enabled = (bool((r.get("random_steps") or {}).get("enabled"))
-                       or int(r.get("moves_per_turn") or 1) > 1)
-        except Exception:
-            enabled = False
-    if not enabled:
-        return errs
-
-    if "def _begin_turn" not in esrc:
-        errs.append("启用变步数机制但引擎没有 _begin_turn 回合开始事件：掷骰会散落在"
-                    "多处，current_turn 与行动点预算必然不同步。")
-    if "def actable_sides" not in esrc:
-        errs.append("启用变步数机制但引擎没有实现 actable_sides()：驱动层会退化成"
-                    "[current_turn] 单值，AI 连走与 0 步架空无法表达。")
-    def _code_only(block: str) -> str:
-        # 只看代码行：注释/说明里提到函数名不算真的调用（否则正常构建被误拦）
-        return "\n".join(ln.split("#")[0] for ln in block.splitlines())
-
-    i = esrc.find("def apply_action")
-    if i >= 0:
-        j = esrc.find("\n    def ", i + 10)
-        body = esrc[i:(j if j > 0 else i + 4000)]
-        code = _code_only(body)
-        if "steps_remaining" not in code and "turn_steps" not in code:
-            errs.append("apply_action 里没有任何行动点门禁：随机步数只会影响"
-                        "「是否换手」，掷出 0 步仍能落子，机制形同虚设。")
-    i = esrc.find("def ai_action")
-    if i >= 0:
-        j = esrc.find("\n    def ", i + 10)
-        body = esrc[i:(j if j > 0 else i + 2000)]
-        if "roll_random_steps" in _code_only(body):
-            errs.append("ai_action 里仍在调用 roll_random_steps：掷骰必须只发生在"
-                        "_begin_turn，否则预算语义会被反复重置。")
-    return errs
-
+# ── 已移除：v2/v3 机制引擎静态契约检查（ENG-P0-007 清理）──────────────
+# check_mechanism_contract / check_turn_rhythm_contract 检查的是 v2/v3 的
+# games/<id>/mechanism_engine.py（_find_active_mechanism 的 remaining 记账、
+# _begin_turn 掷骰、apply_action 的 steps_remaining 门禁、ai_action 里的
+# roll_random_steps）与 configs/rules.json 的 random_steps / moves_per_turn。
+# v4 起 game.json 是唯一真源：机制引擎文件已删除、机制语义由 defs 表达式
+# 表达，两条检查只剩「文件不在就跳过」的空转，或对着 core.lang 的薄包装
+# engine.py 报假阳性（缺 _begin_turn / actable_sides），故随 v3 一并移除。
+# v4 侧仍由 check_compiled_rules（编译门禁）+ check_engine（selftest 实跑）
+# 兜底；将来若需要机制级契约检查，应按 game.json 的 defs 重写。
 def check_manifest(build: Build, game_id: str) -> List[str]:
     """能力声明体检：格式写错不会拦发布，但要提醒——静默失效最难查。
 
@@ -510,9 +367,9 @@ def compare_opening(base: Optional[Dict[str, Any]],
                     emit(
                         f"{side} 方棋子「{ptype}」开局走法从 {bmoves} 变成了 0，"
                         f"而它还在棋盘上 —— 这次改动把它改瘫了，禁止发布。"
-                        f"常见原因：在 rule_engine.py 里把某整行/整列/整片区域设成"
+                        f"常见原因：在 game.json 的落点过滤里把某整行/整列/整片区域设成"
                         f"「不可停留」却没给替代落点（贴着该区域的兵种会被集体钉死），"
-                        f"或 pieces_{side}.json 的 moves/sym 写错、整文件重写丢了定义。"
+                        f"或该兵种的 moves/落点表达式写错、整文件重写丢了定义。"
                         f"请给棋子一条合法的替代落点后重新 validate；若确实就是要"
                         f"「让 {ptype} 不能动」，在 rules.json 写 "
                         f'intended_disabled_piece_types: ["{ptype}"] 显式声明。',
@@ -532,7 +389,7 @@ def compare_opening(base: Optional[Dict[str, Any]],
         if n_open.get(ptype, 0) == 0:
             emit(
                 f"棋子「{ptype}」开局走法从 {bmoves} 变成了 0 —— 这次改动把它改瘫了，"
-                f"禁止发布。请检查落点过滤 / pieces_*.json 的 moves/sym / 引擎走法分支，"
+                f"禁止发布。请检查 game.json 的落点过滤 / 该兵种的 moves 表达式 / 引擎走法分支，"
                 f"用 get_state 逐兵种核对后重新 validate。若确实要让 {ptype} 完全不动，"
                 f'在 rules.json 写 intended_disabled_piece_types: ["{ptype}"] 显式声明。',
                 ptype)
@@ -705,9 +562,9 @@ async def check_http(build: Build) -> Dict[str, Any]:
 
 
 def check_compiled_rules(build: Build, game_id: str) -> Dict[str, Any]:
-    """v3 编译门禁（手册 §13 / §18.3）：编译当前 build 的 game.json。
+    """v4 编译门禁：编译当前 build 的 game.json（v3 承袭下来的冻结门禁，前缀改 v4）。
 
-    这是 v3 对缓存侧的**唯一**改动点：run_validation 调用本 helper，因此
+    这是编译门禁对缓存侧的**唯一**改动点：run_validation 调用本 helper，因此
     Agent 校验/finish 与缓存命中 applier 两条路径都会经过同一道编译门禁。
     不改缓存核心结构、不改 applier。
 
@@ -726,39 +583,39 @@ def check_compiled_rules(build: Build, game_id: str) -> Dict[str, Any]:
     try:
         game = json.loads(path.read_text(encoding="utf-8"))
     except Exception as e:
-        out["errors"].append(f"[v3 编译] {rel} 非法 JSON：{e}")
+        out["errors"].append(f"[v4 编译] {rel} 非法 JSON：{e}")
         return out
     try:
         from core.compiler import compile_game
     except Exception as e:
         out["warnings"].append(
-            f"[v3 编译] 已检测到 {rel}，但冻结内核 core.compiler 不可用"
+            f"[v4 编译] 已检测到 {rel}，但冻结内核 core.compiler 不可用"
             f"（{type(e).__name__}: {e}）；本轮跳过编译门禁，请确认编译器已交付。")
         return out
     try:
         result = compile_game(game, game_id)
     except Exception as e:
         out["errors"].append(
-            f"[v3 编译] compile_game 异常：{type(e).__name__}: {e}。请修正 {rel} 后重试。")
+            f"[v4 编译] compile_game 异常：{type(e).__name__}: {e}。请修正 {rel} 后重试。")
         return out
     if bool(getattr(result, "ok", False)):
         for w in (getattr(result, "warnings", None) or []):
-            out["warnings"].append(f"[v3 编译告警] {w}")
+            out["warnings"].append(f"[v4 编译告警] {w}")
         return out
     for err in (getattr(result, "errors", None) or []):
         if isinstance(err, dict):
             out["errors"].append(
-                "[v3 编译] [{code}] {path}：{constraint}；建议：{suggestion}".format(
+                "[v4 编译] [{code}] {path}：{constraint}；建议：{suggestion}".format(
                     code=err.get("code", "E_UNKNOWN"),
                     path=err.get("path", "<root>"),
                     constraint=err.get("constraint", ""),
                     suggestion=err.get("suggestion", ""),
                 ))
         else:
-            out["errors"].append(f"[v3 编译] {err}")
+            out["errors"].append(f"[v4 编译] {err}")
         # 一次返回全部错误（手册 §14.3 聚合原则）；run_validation 统一截断。
     if not out["errors"]:
-        out["errors"].append(f"[v3 编译] {rel} 编译失败（编译器未给出明细）。")
+        out["errors"].append(f"[v4 编译] {rel} 编译失败（编译器未给出明细）。")
     return out
 
 
@@ -801,8 +658,6 @@ async def run_validation(build: Build, game_id: str, deep: bool = True,
     warnings += _v3.get("warnings") or []
     errors += check_piece_definitions(build, game_id)
     errors += check_rules_contract(build, game_id)
-    errors += check_mechanism_contract(build, game_id)
-    errors += check_turn_rhythm_contract(build, game_id)
     warnings += check_manifest(build, game_id)
     if not errors:
         eng = await asyncio.to_thread(check_engine, build, game_id)

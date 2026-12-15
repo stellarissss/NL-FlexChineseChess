@@ -33,6 +33,76 @@ class GameSession:
         self.last_save: float = 0.0
         self.reload(full=True)
 
+    def _apply_derived_configs(self):
+        """把引擎从 game.json 派生的前端配置（board/pieces_*/rules）并进 configs。
+
+        v4 起 game.json 是对局规则的唯一真源：棋盘几何、棋子显示名（label）、
+        将帅标记（is_king）、胜法说明、AI 难度都写在那里。前端只认旧的 configs
+        形状（board.geometry / pieces_<side> / rules），所以在这里做一次单向派生：
+
+        - board：以派生 geometry 为准；appearance 仅在 game.json 写了才覆盖，
+          否则保留磁盘上的外观（外观属于美术配置，规则没描述就不动它）。
+        - pieces_<side>：按兵种覆盖 label / is_king，保留旧条目上的其它字段。
+        - rules：以派生字段覆盖（win_conditions / turn_rules / ai_difficulty …），
+          保留旧 rules 上的其余说明性字段。
+        - ui_config 等纯展示配置完全不碰。
+
+        派生失败（引擎没有 export_configs、编译出错等）时静默跳过 —— 旧配置
+        仍在 configs 里，前端仍可渲染，不至于白屏。
+        """
+        fn = getattr(self.engine, "export_configs", None)
+        if not fn:
+            return
+        try:
+            derived = fn() or {}
+        except Exception as e:
+            print(f"[config] 派生配置失败（沿用旧 configs）: {e}")
+            return
+        if not isinstance(derived, dict):
+            return
+
+        new_board = derived.get("board")
+        if isinstance(new_board, dict):
+            board = copy.deepcopy(self.configs.get("board") or {})
+            if isinstance(new_board.get("geometry"), dict):
+                board["geometry"] = copy.deepcopy(new_board["geometry"])
+            if new_board.get("appearance"):
+                board["appearance"] = copy.deepcopy(new_board["appearance"])
+            self.configs["board"] = board
+
+        for key, value in derived.items():
+            if not key.startswith("pieces_") or not isinstance(value, dict):
+                continue
+            old = copy.deepcopy(self.configs.get(key) or {})
+            pieces = dict(old.get("pieces") or {})
+            for ptype, entry in (value.get("pieces") or {}).items():
+                base = dict(pieces.get(ptype) or {})
+                if isinstance(entry, dict):
+                    base.update(entry)
+                pieces[ptype] = base
+            for k, v in value.items():
+                if k != "pieces":
+                    old[k] = copy.deepcopy(v)
+            old["pieces"] = pieces
+            self.configs[key] = old
+
+        if isinstance(derived.get("rules"), dict):
+            rules = copy.deepcopy(self.configs.get("rules") or {})
+            rules.update(copy.deepcopy(derived["rules"]))
+            self.configs["rules"] = rules
+
+        # 初始局面（旧 configs 键）同样从 v4 SSOT 派生：Agent 改 game.json 的
+        # setup 就是改初始布局。发布编排的换子对齐（agent.runtime._sync_live_types）、
+        # meta 的 first_side 兜底都读这个键 —— 不派生就会读到磁盘上过期的
+        # configs/initial/board_state.json，把活局兵种按旧布局改回去。
+        try:
+            init_state = self.engine.new_state() if self.engine else None
+        except Exception as e:
+            print(f"[config] 初始局面派生失败（沿用磁盘上的 board_state.json）: {e}")
+            init_state = None
+        if isinstance(init_state, dict) and isinstance(init_state.get("pieces"), list):
+            self.configs["initial_board_state"] = copy.deepcopy(init_state)
+
     # ── 载入 ──
     def reload(self, full: bool = True):
         """重新加载引擎与配置。full=True 时同时重建对局状态（换棋种）。"""
@@ -42,6 +112,7 @@ class GameSession:
             self.manifest = load_manifest(self.game_id, self.build_dir)
             self.configs, self.config_files = self._read_configs(self.game_id, self.build_dir)
             self.engine = load_engine(self.game_id, self.build_dir, self.configs)
+            self._apply_derived_configs()
             if full or not self.state:
                 self.state = self._read_state()
             else:
