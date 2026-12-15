@@ -884,6 +884,10 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         ok = bool(getattr(result, "ok", False))
         errors = list(getattr(result, "errors", None) or [])
         warnings = list(getattr(result, "warnings", None) or [])
+        _wtext = "; ".join(
+            (f"[{w.get('code', 'W')}] {w.get('path', '<root>')}：{w.get('message', '')}"
+             if isinstance(w, dict) else str(w))
+            for w in warnings)
         ctx.last_compile_ok = ok
         if ok:
             compiled = getattr(result, "compiled", None)
@@ -905,7 +909,7 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
             ctx.last_compile_detail = "编译成功"
             return ("OK 编译成功（game.json → CompiledRules，不可变产物已就绪）。\n" +
                     json.dumps(digest, ensure_ascii=False) +
-                    ("\n⚠ 编译告警：" + "; ".join(str(w) for w in warnings) if warnings else "") +
+                    ("\n⚠ 编译告警：" + _wtext if warnings else "") +
                     "\n现在可以 finish()。")
         # 失败：逐条返回 path + constraint + suggestion（手册 §14 错误契约）
         lines = ["FAILED: game.json 编译未通过，禁止 finish。请逐条按 suggestion 修正后重编（一次性返回全部错误）："]
@@ -924,7 +928,7 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
             else:
                 lines.append(f"{i}. {err}")
         if warnings:
-            lines.append("告警：" + "; ".join(str(w) for w in warnings))
+            lines.append("告警：" + _wtext)
         ctx.last_compile_detail = "\n".join(lines)
         return "\n".join(lines)
 

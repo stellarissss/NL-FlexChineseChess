@@ -600,7 +600,13 @@ def check_compiled_rules(build: Build, game_id: str) -> Dict[str, Any]:
         return out
     if bool(getattr(result, "ok", False)):
         for w in (getattr(result, "warnings", None) or []):
-            out["warnings"].append(f"[v4 编译告警] {w}")
+            if isinstance(w, dict):
+                out["warnings"].append(
+                    "[v4 编译告警] [{code}] {path}：{msg}".format(
+                        code=w.get("code", "W"), path=w.get("path", "<root>"),
+                        msg=w.get("message", "")))
+            else:
+                out["warnings"].append(f"[v4 编译告警] {w}")
         return out
     for err in (getattr(result, "errors", None) or []):
         if isinstance(err, dict):

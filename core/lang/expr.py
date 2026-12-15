@@ -14,7 +14,15 @@ index_of/sort/for_each/simulate）与 def 的 `code` 形参，实参不立即求
   · 实参写成 {"var": x} / {"lambda": ...} → 直接求值得到函数值（可用于传递谓词）；
   · 实参写成普通表达式 → 自动包成函数值，调用时绑定 it / idx / acc（+ dest=it）；
   · 实参写成数组 → 视为多个条件全都要成立（{"and": [...]}）；
+    **要在这里返回列表字面量（如坐标对 [x, y]）必须写 {"list": [e1, e2]}**，
+    直接写裸数组会被当成 and，结果是布尔串而不是列表（QA-LIVE-003 C2 实案）。
   · 实参写成 null / {} → 恒真。
+
+变量作用域（编译期校验）：{"var": "名字"} 的首段名字必须是「根作用域已知名」
+（ROOT_SCOPE_NAMES：state/board/side/actor/opponent/pieces/vars/turn/move_history/
+game/self/dest/from/captured/action/piece_type/it/idx/acc）或当前可见的本地绑定
+（def 形参 / lambda 形参 / let 绑定，含嵌套作用域）。都不认识 → E_REF_UNRESOLVED
+（带 path + 最相近名字建议）。以前未知名静默得 null，会把 goal 写恒假/恒真（同 C2 实案）。
 """
 from __future__ import annotations
 
@@ -28,6 +36,33 @@ from .runtime import Env, Fn, LangError, lookup as _env_lookup
 
 _TRUE_FN = Fn(lambda env: True, None)
 _MISSING = object()
+
+# 根作用域已知名：与 core/lang/engine.py 的**实际绑定**一一对应（改引擎绑定必须同步这里）。
+#   _root()                  state / board / side / actor / opponent / pieces / vars / turn /
+#                            move_history / game
+#   _eval_moves / moves 求值  self / side
+#   _place_targets 求值       side / piece_type
+#   turn.legal / _action_legal action
+#   effects 的绑定            side / actor / opponent / self / dest / from / captured
+#   谓词 / 折叠（Fn.call_it）  it / idx / acc（apply 的 dest=it 见 game.json 的 when 传参）
+# 注意：action 只在 turn.legal / 动作合法性判定里有绑定；effects 里要用 dest / self。
+ROOT_SCOPE_NAMES = frozenset({
+    "state", "board", "side", "actor", "opponent", "pieces", "vars", "turn",
+    "move_history", "game",
+    "self", "dest", "from", "captured", "action", "piece_type",
+    "it", "idx", "acc",
+})
+
+# 最常被写错的别名（给 E_REF_UNRESOLVED 的建议用，不参与求值）
+_VAR_ALIASES = {
+    "other": "opponent", "enemy": "opponent", "rival": "opponent",
+    "me": "self", "myself": "self", "piece": "self",
+    "to": "dest", "target": "dest", "dst": "dest",
+    "src": "from", "origin": "from",
+    "player": "actor", "who": "actor",
+    "current_side": "side", "turn_side": "side",
+    "actions": "action", "act": "action",
+}
 
 
 def _truthy(v) -> bool:
@@ -59,25 +94,61 @@ class DefSpec:
 
 
 class ExprCtx:
-    """编译上下文：错误聚合 + defs 表 + 当前位置（读/写模式）。"""
+    """编译上下文：错误聚合 + defs 表 + 当前位置（读/写模式）+ 词法作用域栈。"""
 
     def __init__(self, errors: List[dict], defs: Dict[str, DefSpec],
                  mode: str = "read", max_depth: int = 40,
-                 current_def: Optional[DefSpec] = None):
+                 current_def: Optional[DefSpec] = None,
+                 locals_: Sequence[str] = (),
+                 warnings: Optional[List[dict]] = None):
         self.errors = errors
+        self.warnings = warnings      # 可为 None（只收集错误）——软告警走这里
         self.defs = defs
         self.mode = mode              # read | do | def
         self.max_depth = max_depth
         self.current_def = current_def
         self.mutated = False
+        # 作用域栈：栈底是根作用域已知名；上面是 let / lambda / def 形参的局部名
+        self.scopes: List[set] = [set(ROOT_SCOPE_NAMES)]
+        if locals_:
+            self.scopes.append({str(x) for x in locals_})
 
     def mark_mutated(self) -> None:
         self.mutated = True
+
+    # ── 作用域 ──
+    def push_scope(self, names: Sequence[str] = ()) -> None:
+        self.scopes.append({str(x) for x in names})
+
+    def add_local(self, name: str) -> None:
+        self.scopes[-1].add(str(name))
+
+    def pop_scope(self) -> None:
+        if len(self.scopes) > 1:
+            self.scopes.pop()
+
+    def known(self, head: str) -> bool:
+        for s in self.scopes:
+            if head in s:
+                return True
+        return False
+
+    def known_names(self) -> set:
+        out: set = set()
+        for s in self.scopes:
+            out |= s
+        return out
 
     def err(self, code: str, path: str, constraint: str, suggestion: str,
             example: Any = None) -> None:
         from .errors import make_error
         self.errors.append(make_error(code, path, constraint, suggestion, example))
+
+    def warn(self, code: str, path: str, message: str) -> None:
+        if self.warnings is None:
+            return
+        from .errors import make_warning
+        self.warnings.append(make_warning(code, path, message))
 
 
 def _suggest(name: str, candidates) -> str:
@@ -85,6 +156,46 @@ def _suggest(name: str, candidates) -> str:
     if near:
         return "；是不是想写 " + " / ".join(repr(n) for n in near) + "？"
     return ""
+
+
+def _var_candidates(head: str, names) -> List[str]:
+    """var 未知名时的候选建议：别名表 → 字面相似 → 同首字母（other→opponent 这类）。"""
+    out: List[str] = []
+    alias = _VAR_ALIASES.get(str(head).lower())
+    if alias:
+        out.append(alias)
+    for n in difflib.get_close_matches(str(head), list(names), n=3, cutoff=0.6):
+        if n not in out:
+            out.append(n)
+    if not out:
+        for n in sorted(names):
+            if n[:1] == str(head)[:1] and n not in out:
+                out.append(n)
+    return out[:3]
+
+
+def _check_var_ref(ctx: "ExprCtx", ref: Any, path: str) -> None:
+    """编译期作用域校验：{"var": "名字.路径"} 的首段必须是已知名。
+
+    未知名以前静默得 null（goal 写成恒假/恒真都不报错，QA-LIVE-003 C2 实案：
+    goal 里把 opponent 写成 other → 谁都不可能赢）。这里改成硬错误。
+    """
+    head = str(ref).split(".")[0]
+    if ctx.known(head):
+        return
+    known = ctx.known_names()
+    cand = _var_candidates(head, known)
+    if cand:
+        sug = ("改成 " + " / ".join(repr(c) for c in cand) +
+               "；若这是你自己造的名字，先用 let 绑定或用 def / lambda 形参声明它。")
+    else:
+        sug = ("改成根作用域已知名（side/actor/opponent/pieces/self/dest/from/captured/"
+               "action/it/idx/…）之一；自己造的名字先用 let 绑定或写成 def / lambda 形参。")
+    ctx.err("E_REF_UNRESOLVED", path,
+            f"var 引用了当前作用域里不存在的名字 {head!r}：求值恒为 null，"
+            f"条件会静默变成恒假/恒真（goal / 走法 / 落点都会整体失效）",
+            sug,
+            {"var": cand[0] if cand else "side"})
 
 
 # ── 变量取值 ──────────────────────────────────────────────────────
@@ -236,6 +347,17 @@ def _view_of(env):
 def _fast_op(name: str, args: Sequence[Callable]) -> Optional[Callable]:
     """热点内核算子的内联实现（与 ops.py 语义逐条一致）。无对应快路径返回 None。"""
     n = len(args)
+    # ── 列表构造：{"list": [e1, e2, …]}（不是「代码实参裸数组 = and」那套语义）──
+    if name == "list":
+        if n == 0:
+            return lambda env: []
+        if n == 1:
+            a0 = args[0]
+            return lambda env: [a0(env)]
+        if n == 2:
+            a0, a1 = args[0], args[1]
+            return lambda env: [a0(env), a1(env)]
+        return lambda env: [f(env) for f in args]
     # ── 棋盘几何（走法生成最热的一组）──
     if name == "piece_at" and n == 1:
         p0 = args[0]
@@ -664,11 +786,13 @@ def compile_expr(spec: Any, ctx: ExprCtx, path: str,
                 return _const(None)
             default_node = (compile_expr(raw[1], ctx, f"{sub}[1]", mode, depth + 1,
                                          allow_mutate) if len(raw) > 1 else None)
+            _check_var_ref(ctx, raw[0], sub)
             return _make_var(str(raw[0]), default_node)
         if not isinstance(raw, str):
             ctx.err("E_SCHEMA_TYPE", sub, "var 的值必须是字符串（点路径）或 [路径, 默认值]",
                     '写成 {"var": "self.position"}。', {"var": "self.position"})
             return _const(None)
+        _check_var_ref(ctx, raw, sub)
         return _make_var(raw, None)
 
     if name == "let":
@@ -676,10 +800,17 @@ def compile_expr(spec: Any, ctx: ExprCtx, path: str,
             ctx.err("E_SCHEMA_TYPE", sub, 'let 必须是 {"bind": {名字: 表达式}, "in": 表达式}',
                     '写成 {"let": {"bind": {"x": ...}, "in": ...}}。')
             return _const(None)
-        binds = [(str(k), compile_expr(v, ctx, f"{sub}.bind.{k}", mode, depth + 1,
-                                       allow_mutate))
-                 for k, v in (raw.get("bind") or {}).items()]
-        body = compile_expr(raw.get("in"), ctx, f"{sub}.in", mode, depth + 1, allow_mutate)
+        # 顺序绑定（后面的看得见前面的，与运行时 Env 逐条写入同序）：编译期同步开作用域
+        ctx.push_scope()
+        try:
+            binds = []
+            for k, v in (raw.get("bind") or {}).items():
+                node = compile_expr(v, ctx, f"{sub}.bind.{k}", mode, depth + 1, allow_mutate)
+                binds.append((str(k), node))
+                ctx.add_local(str(k))
+            body = compile_expr(raw.get("in"), ctx, f"{sub}.in", mode, depth + 1, allow_mutate)
+        finally:
+            ctx.pop_scope()
 
         nb = len(binds)
         if nb == 1:
@@ -741,7 +872,12 @@ def compile_expr(spec: Any, ctx: ExprCtx, path: str,
                     '写成 {"lambda": {"params": ["x"], "body": ...}}。')
             return _const(None)
         names = tuple(str(p) for p in (raw.get("params") or []))
-        body = compile_expr(raw.get("body"), ctx, f"{sub}.body", mode, depth + 1, allow_mutate)
+        ctx.push_scope(names)
+        try:
+            body = compile_expr(raw.get("body"), ctx, f"{sub}.body", mode, depth + 1,
+                                allow_mutate)
+        finally:
+            ctx.pop_scope()
 
         def lam_node(env, _names=names, _body=body):
             return Fn(_body, env, _names)
@@ -934,13 +1070,48 @@ def _bind_args(name: str, raw: Any, params: List[str], path: str, ctx: ExprCtx,
     return [(raw, params[0] if params else "arg0")], True
 
 
+def _code_arg_array_warning(val: list, ctx: "ExprCtx", path: str) -> None:
+    """编译告警：代码实参里的裸数组是「多个条件取与（AND）」的旧语法。
+
+    若数组元素看起来**不像条件**（字面量 / 嵌套数组 / {"list": …}，或清一色
+    {"var": …}），多半是「想在这里返回一个数组值（坐标对 [x, y]）」而踩到 and 语义
+    —— QA-LIVE-003 C2 黑白棋草稿的 `{"map": [range(8), [{"var":"it"}, {"var":"idx"}]]}`
+    就是这么变成一串 true/false 的。软告警、不拦编译（现有 game.json / 夹具里的
+    `when: [cond, …]` 全数豁免：那里元素都是算子/def 调用）。
+    """
+    if ctx.warnings is None or not isinstance(val, list) or len(val) < 2:
+        return
+    bad = []
+    for x in val:
+        if isinstance(x, bool):
+            continue
+        if x is None or isinstance(x, (int, float, str)):
+            bad.append("字面量")
+        elif isinstance(x, list):
+            bad.append("嵌套数组")
+        elif isinstance(x, dict) and len(x) == 1 and "list" in x:
+            bad.append('{"list": …}')
+    if not bad and all(isinstance(x, dict) and len(x) == 1 and "var" in x for x in val):
+        bad.append("清一色 var 引用")
+    if not bad:
+        return
+    ctx.warn(
+        "W_CODE_ARG_ARRAY_AND", path,
+        "代码实参位置的裸数组 = 多个条件取与（等价 {\"and\": [...]}），但这里有 "
+        + "、".join(sorted(set(bad)))
+        + " 元素：若本意是返回一个数组值（坐标对 [x, y]、格子列表等），裸数组会被当成布尔 "
+          "and 求值（得到一串 true/false），请改写成 {\"list\": [e1, e2]}（列表字面量算子）；"
+          "若确实是「多个布尔条件都要成立」，可忽略本告警（显式写 {\"and\": [...]} 更清楚）。")
+
+
 def _code_arg(val: Any, ctx: ExprCtx, path: str, mode: str, depth: int,
               allow_mutate: bool) -> Callable:
     """编译「代码实参」：返回一个求值得到函数值(Fn)的节点。"""
     if val is None or (isinstance(val, dict) and not val):
         return _const(_TRUE_FN)
     if isinstance(val, list):
-        # 多个条件写成数组 → 全部成立
+        # 多个条件写成数组 → 全部成立（注意：不是列表字面量！要返回数组用 {"list": […]}
+        _code_arg_array_warning(val, ctx, path)
         inner = compile_expr({"and": val}, ctx, path, mode, depth, allow_mutate)
         return _wrap_code(inner)
     if isinstance(val, dict) and len(val) == 1:

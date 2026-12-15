@@ -358,7 +358,10 @@ def compile_game(game: dict, game_id: str = "xiangqi") -> E.CompilationResult:
 
     def _compile_defs() -> None:
         for name, spec in defs.items():
-            body_ctx = ExprCtx(ctx.errors, defs, mode="def", current_def=spec)
+            # locals_=spec.params：def 形参（含 code 形参）进词法作用域，
+            # {"var": "pos"} 才认识自己的形参（未知名一律 E_REF_UNRESOLVED）
+            body_ctx = ExprCtx(ctx.errors, defs, warnings=ctx.warnings, mode="def", current_def=spec,
+                               locals_=spec.params)
             spec.body = compile_expr(defs_raw[name].get("body"), body_ctx, f"{spec.path}.body")
             spec.mutates = body_ctx.mutated
         # 传递 mutates（不动点）
@@ -421,7 +424,7 @@ def compile_game(game: dict, game_id: str = "xiangqi") -> E.CompilationResult:
             moves_raw = []
         move_nodes = []
         for i, mv in enumerate(moves_raw):
-            node = compile_expr(mv, ExprCtx(ctx.errors, defs, mode="read"), f"{path}.moves[{i}]")
+            node = compile_expr(mv, ExprCtx(ctx.errors, defs, warnings=ctx.warnings, mode="read"), f"{path}.moves[{i}]")
             move_nodes.append(node)
         value = entry.get("value", attrs.get("value"))
         if value is None:
@@ -432,7 +435,7 @@ def compile_game(game: dict, game_id: str = "xiangqi") -> E.CompilationResult:
             value = 1
         pt_node = None
         if place_targets_raw is not None:
-            pt_node = compile_expr(place_targets_raw, ExprCtx(ctx.errors, defs, mode="read"),
+            pt_node = compile_expr(place_targets_raw, ExprCtx(ctx.errors, defs, warnings=ctx.warnings, mode="read"),
                                    f"{path}.place_targets")
             place_flag = True
         pieces[ptype] = PieceDef(ptype, dict(labels), attrs, value, place_flag, move_nodes,
@@ -510,12 +513,12 @@ def compile_game(game: dict, game_id: str = "xiangqi") -> E.CompilationResult:
         ap_node = None
         ap_value = int(ap_raw)
     else:
-        ap_node = compile_expr(ap_raw, ExprCtx(ctx.errors, defs, mode="read"),
+        ap_node = compile_expr(ap_raw, ExprCtx(ctx.errors, defs, warnings=ctx.warnings, mode="read"),
                                "turn.action_points")
         ap_value = None
-    skip_node = (compile_expr(turn_raw.get("skip"), ExprCtx(ctx.errors, defs, mode="read"),
+    skip_node = (compile_expr(turn_raw.get("skip"), ExprCtx(ctx.errors, defs, warnings=ctx.warnings, mode="read"),
                               "turn.skip") if turn_raw.get("skip") is not None else None)
-    legal_node = (compile_expr(turn_raw.get("legal"), ExprCtx(ctx.errors, defs, mode="read"),
+    legal_node = (compile_expr(turn_raw.get("legal"), ExprCtx(ctx.errors, defs, warnings=ctx.warnings, mode="read"),
                                "turn.legal") if turn_raw.get("legal") is not None else None)
     turn = {"order": sides, "first": first, "action_points_node": ap_node,
             "action_points": ap_value, "skip": skip_node, "legal": legal_node}
@@ -551,7 +554,7 @@ def compile_game(game: dict, game_id: str = "xiangqi") -> E.CompilationResult:
                 ctx.err("E_SEMANTIC_INVALID", f"{path}.id", f"目标 id {gid!r} 重复",
                         "给每个目标唯一 id。")
             goal_ids.add(gid)
-            when_node = compile_expr(entry.get("when"), ExprCtx(ctx.errors, defs, mode="read"),
+            when_node = compile_expr(entry.get("when"), ExprCtx(ctx.errors, defs, warnings=ctx.warnings, mode="read"),
                                      f"{path}.when")
             for_spec = entry.get("for")
             if for_spec not in (None, "$side", "$any", "$self", "$opponent") \
@@ -599,7 +602,7 @@ def compile_game(game: dict, game_id: str = "xiangqi") -> E.CompilationResult:
                     f"on_turn_start / on_turn_end。",
                     {"on": "on_capture"})
             continue
-        when_node = (compile_expr(raw.get("when"), ExprCtx(ctx.errors, defs, mode="read"),
+        when_node = (compile_expr(raw.get("when"), ExprCtx(ctx.errors, defs, warnings=ctx.warnings, mode="read"),
                                   f"{path}.when") if raw.get("when") is not None else None)
         actions = raw.get("do")
         if not isinstance(actions, list) or not actions:
@@ -608,7 +611,7 @@ def compile_game(game: dict, game_id: str = "xiangqi") -> E.CompilationResult:
             actions = []
         do_nodes = []
         for j, act in enumerate(actions):
-            do_nodes.append(compile_expr(act, ExprCtx(ctx.errors, defs, mode="do"),
+            do_nodes.append(compile_expr(act, ExprCtx(ctx.errors, defs, warnings=ctx.warnings, mode="do"),
                                          f"{path}.do[{j}]"))
         effects.append({"id": raw.get("id") or f"effect_{i}", "on": event,
                         "when": when_node, "do": do_nodes})
@@ -617,14 +620,14 @@ def compile_game(game: dict, game_id: str = "xiangqi") -> E.CompilationResult:
     place_targets_node = None
     if game.get("place_targets") is not None:
         place_targets_node = compile_expr(game.get("place_targets"),
-                                          ExprCtx(ctx.errors, defs, mode="read"),
+                                          ExprCtx(ctx.errors, defs, warnings=ctx.warnings, mode="read"),
                                           "place_targets")
 
     # ── ai ──
     ai_raw = game.get("ai") if isinstance(game.get("ai"), dict) else {}
     ai = dict(ai_raw)
     if "eval" in ai_raw:
-        ai["eval"] = compile_expr(ai_raw["eval"], ExprCtx(ctx.errors, defs, mode="read"),
+        ai["eval"] = compile_expr(ai_raw["eval"], ExprCtx(ctx.errors, defs, warnings=ctx.warnings, mode="read"),
                                   "ai.eval")
     if "human_side" in ai_raw and sides and ai_raw["human_side"] not in sides:
         ctx.err("E_REF_UNRESOLVED", "ai.human_side", "human_side 必须是 turn.order 里的阵营",

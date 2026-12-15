@@ -194,6 +194,44 @@ def stuck_hints(eng, state, sides) -> str:
     return ("可行动作诊断建议：" + "；".join(hints)) if hints else ""
 
 
+def place_target_warnings(eng) -> list:
+    """软警告：落子类棋子（place）没声明 place_targets → 落点不受约束（全盘空格）。
+
+    种子（QA-LIVE-003 C2 黑白棋草稿）：`pieces.stone` 写了 "place": true，又照移动类
+    棋子的习惯写了 "moves": [{move.place_empty}] —— 但 place 的合法落点只认
+    place_targets（棋子级优先，其次顶层 place_targets），moves 只影响「移动」类走法。
+    结果 legal_actions 返回全盘 60 个空格（本该只有 4 个能夹子的落点），
+    且同一枚棋子同时产出 move 与 place 两种动作。
+
+    只警告不拦发布：像五子棋那样「放哪都行」的玩法本来就合法（只是显式写
+    place_targets 更清楚）。有 moves 的写法给更强提示（几乎一定是写错了）。
+    """
+    out = []
+    rules = getattr(eng, "rules", None)
+    if rules is None:
+        return out
+    pieces = getattr(rules, "pieces", None) or {}
+    top = getattr(rules, "place_targets", None)
+    for ptype, pdef in pieces.items():
+        if not getattr(pdef, "place", False):
+            continue
+        if getattr(pdef, "place_targets", None) is not None or top is not None:
+            continue
+        if getattr(pdef, "moves", None):
+            out.append(
+                f"落子类棋子 {ptype!r} 声明了 place 却没写 place_targets，还写了 moves："
+                "place 的合法落点只认 place_targets（棋子级或顶层），moves 只影响「移动」类走法"
+                " → 当前所有空格都会成为落点（而且同一枚棋子会同时产出 move/place 两种动作）。"
+                "补 place_targets（如 {\"<你的合法落点 def>\": {}}，五子棋是 move.place_empty）"
+                "并把落子棋子的 moves 清掉。")
+        else:
+            out.append(
+                f"落子类棋子 {ptype!r} 声明了 place 但没写 place_targets："
+                "当前所有空格都是合法落点（若这就是「放哪都行」的玩法可忽略本告警；"
+                "想约束落点请写 place_targets，棋子级或顶层 place_targets 均可）。")
+    return out
+
+
 def _where(state, action) -> str:
     pid = action.get("piece_id")
     to = list(action.get("to") or [])
@@ -491,6 +529,13 @@ def main() -> int:
     # ── 开局即终局硬校验：new_state() 已经 ended / 已满足胜负条件 ──
     if not errors:
         errors.extend(opening_terminal_errors(eng, state))
+
+    # ── 落点软警告：落子类棋子没写 place_targets（全盘空格都算落点）── 只警告不拦
+    if not errors:
+        try:
+            warnings.extend(place_target_warnings(eng))
+        except Exception:
+            pass
 
     # ── 开局签名：每种棋子开局有多少合法走法（多种子聚合） ──
     # 这是「配置改了但引擎没生效」的照妖镜。随机设计下每个种子结果可能不同，

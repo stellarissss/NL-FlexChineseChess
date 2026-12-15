@@ -35,11 +35,14 @@ FIRST_TURN_EFFORT = get_first_turn_effort()
 
 HARD_BUDGET = 360.0          # 玩家指令的硬上限（秒）
 RESERVE_FOR_DELIVERY = 22.0  # 留给校验与发布
-MAX_ORCH_STEPS = 150         # 步数护栏：历史实测时间预算才是真瓶颈（56 步 ~110s 就耗尽），
+MAX_ORCH_STEPS = 220         # 步数护栏：历史实测时间预算才是真瓶颈（56 步 ~110s 就耗尽），
                              # 放宽步数、仍由 HARD_BUDGET 兜底，避免「还有时间却没步数」。
                              # 2026-12 QA-LIVE-002 复盘：80 步被撞顶 4 次（C1/C3/N1/N4），
                              # 80 步只花 60–77s（HARD_BUDGET=360s 还有大量余量），
                              # 上调到 150 步让「时间」而不是「步数」成为唯一瓶颈。
+                             # 2026-12 QA-LIVE-003 复跑：150 步又被走满（C2 黑白棋 150 步
+                             # 99s，时间还剩 ~240s，超时保护 RESERVE_FOR_DELIVERY 没触发）
+                             # → 上调到 220 步；时间保护不变（HARD_BUDGET=360 / 留 22s 交付）。
 MAX_WORKER_STEPS = 12
 MAX_WORKERS = 4
 
@@ -135,6 +138,10 @@ class AgentRuntime:
         self.logs: List[Dict[str, Any]] = []
         self.steps: int = 0
         self.deadline: float = 0.0
+        # QA-LIVE-003 诊断诉求：任务记录里留住「工具调用序列 + 最后一次工具错误」，
+        # 这样事后只看 last_job.json 就能复盘（原先进程内 events 只留尾部、重启即丢）。
+        self.tool_log: List[Dict[str, Any]] = []
+        self.last_tool_error: str = ""
         # D2/D3：本次发布的客观变更清单（按 id 的 type/name 等字段变化 + 规则配置）。
         # 只用于告警与展示，绝不参与回滚/中断判定。
         self.objective_diff: List[Dict[str, Any]] = []
@@ -180,6 +187,23 @@ class AgentRuntime:
     def clear_logs(self):
         self.logs.clear()
 
+    # ── 工具调用留痕（只用于事后诊断，不参与任何判定）──
+    def _note_tool(self, name: str, args: Any, result: Any, who: str = "") -> None:
+        try:
+            r = result if isinstance(result, str) else str(result)
+            ok = not (r.startswith("ERROR") or r.startswith("FAILED"))
+            lbl = (who + ":" + name) if who else name
+            self.tool_log.append({
+                "n": lbl, "ok": ok,
+                "a": self._snippet({"name": name, "args": args or {}})[:80],
+            })
+            if len(self.tool_log) > 400:
+                self.tool_log = self.tool_log[-250:]
+            if not ok:
+                self.last_tool_error = f"{lbl}: {r[:240]}"
+        except Exception:
+            pass
+
     # ── 结果持久化：代码改动会冷启动进程，内存里的 job 状态会丢 ──
     def persist(self):
         try:
@@ -191,6 +215,8 @@ class AgentRuntime:
                 "game": self.game_id,
                 "phase": self.phase,
                 "started_at": self.started_at,
+                "tools": self.tool_log[-200:],
+                "last_tool_error": self.last_tool_error,
                 "finished_at": self.finished_at,
                 "events": self.events[-120:],
                 "validation": self.validation or {},
@@ -230,6 +256,8 @@ class AgentRuntime:
         self.error = ""
         self.validation = {}
         self.objective_diff = []
+        self.tool_log = []
+        self.last_tool_error = ""
         self.steps = 0
         self.started_at = time.time()
         self.finished_at = 0.0
@@ -416,6 +444,7 @@ class AgentRuntime:
         if name == "finish":
             self.emit("check", "校验并发布")
         r = await dispatch(ctx, name, call.get("args") or {})
+        self._note_tool(name, call.get("args") or {}, r)
         if name in ("validate", "finish"):
             ok = not r.startswith("FAILED") and not r.startswith("ERROR")
             self.emit("check", "校验通过" if ok else "校验未通过", r[:400])
@@ -478,6 +507,7 @@ class AgentRuntime:
                     break
                 for c in calls:
                     r = await dispatch(ctx, c["name"], c.get("args") or {})
+                    self._note_tool(c["name"], c.get("args") or {}, r, who=str(wid))
                     messages.append({"role": "tool", "tool_call_id": c["id"], "content": r})
                     if ctx.reported:
                         break

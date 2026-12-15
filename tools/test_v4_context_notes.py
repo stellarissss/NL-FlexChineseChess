@@ -436,10 +436,40 @@ def t_budget_exhausted_no_publish():
           cn.load_note("xiangqi")[:40])
 
 
+def t_budget_and_tool_log():
+    """步数预算 220 + 时间护盾不变；任务记录留住工具序列/最后一次工具错误（ENG-P0-017）。"""
+    import agent.runtime as rt
+    check("budget.max_orch_steps_220", rt.MAX_ORCH_STEPS == 220, rt.MAX_ORCH_STEPS)
+    check("budget.time_guard_unchanged",
+          rt.HARD_BUDGET == 360.0 and rt.RESERVE_FOR_DELIVERY > 0,
+          (rt.HARD_BUDGET, rt.RESERVE_FOR_DELIVERY))
+
+    ar = rt.AgentRuntime()
+    ar.job_id = "1700000000000"
+    ar.state = "done"
+    ar._note_tool("read_file", {"path": "games/xiangqi/game.json"}, "ok 320 行")
+    ar._note_tool("write_file", {"path": "games/xiangqi/game.json"}, "ERROR: E_REF_UNRESOLVED")
+    ar._note_tool("validate", {}, "ok")
+    check("toollog.sequence",
+          [t["n"] for t in ar.tool_log] == ["read_file", "write_file", "validate"]
+          and [t["ok"] for t in ar.tool_log] == [True, False, True],
+          ar.tool_log)
+    check("toollog.last_error",
+          "write_file" in ar.last_tool_error and "E_REF_UNRESOLVED" in ar.last_tool_error,
+          ar.last_tool_error)
+    ar.persist()
+    d = rt.AgentRuntime.restore("1700000000000") or {}
+    check("toollog.persisted",
+          isinstance(d.get("tools"), list) and len(d.get("tools")) == 3
+          and d["tools"][1].get("ok") is False
+          and "E_REF_UNRESOLVED" in str(d.get("last_tool_error") or ""),
+          {k: str(d.get(k))[:120] for k in ("tools", "last_tool_error")})
+
+
 def main() -> int:
     for fn in (t_storage, t_render_and_inject, t_writer_task, t_schedule,
                t_lifecycle_restart, t_lifecycle_rollback, t_noop_finish,
-               t_budget_exhausted_no_publish):
+               t_budget_exhausted_no_publish, t_budget_and_tool_log):
         try:
             fn()
         except Exception as e:

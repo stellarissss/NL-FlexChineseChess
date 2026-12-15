@@ -119,7 +119,8 @@ def t_scope():
     check("var.path.list", ev(V("a.1"), a=[1, 2]) == 2)
     check("var.path.dict", ev(V("a.k"), a={"k": "v"}) == "v")
     check("var.path.missing", ev(V("a.nope"), a={"k": 1}) is None)
-    check("var.default", ev({"var": ["nope.deep", 5]}, a=1) == 5)
+    # 缺省值：头段已知（形参 a）、只有路径缺失才回落默认值（头段未知另见 t_var_scope）
+    check("var.default", ev({"var": ["a.nope.deep", 5]}, a=1) == 5)
     check("let.sequential",
           ev({"let": {"bind": {"a": 1, "b": {"+": [V("a"), 1]}}, "in": V("b")}}) == 2)
     check("let.shadow",
@@ -183,6 +184,141 @@ def t_collections():
     check("lambda.apply", ev({"apply": [lam, {"x": 4}]}) == 12)
     check("lambda.as_predicate",
           ev({"map": [L, {"apply": [lam, {"x": V("it")}]}]}) == [3, 6, 9, 12])
+    # {"list": [...]}：列表字面量算子（代码实参位置的裸数组是 and，要数组必须用它）
+    check("list.basic", ev({"list": [1, 2]}) == [1, 2] and ev({"list": []}) == []
+          and ev({"list": ["a"]}) == ["a"] and ev({"list": [5]}) == [5])
+    check("list.in_map_predicate",
+          ev({"map": [["a", "b"], {"list": [V("it"), V("idx")]}]}) == [["a", 0], ["b", 1]])
+    check("list.in_filter_predicate",
+          ev({"filter": [[0, 1, 2], {"list": [V("it")]}]}) == [0, 1, 2]
+          and ev({"filter": [[0, 1, 2], {"list": []}]}) == [])
+    check("list.nested_map_pair",
+          ev({"map": [{"range": [2]},
+                      {"map": [{"range": [2]}, {"list": [V("it"), V("idx")]}]}]})
+          == [[[0, 0], [1, 1]], [[0, 0], [1, 1]]])
+    # 兼容：代码实参里的裸数组仍然是「多个条件取与」（现有 game.json 的 when: [cond, …] 语义不变）
+    check("code_arg.bare_array_still_and",
+          ev({"filter": [[1, 2, 3], [V("it"), {">": [V("it"), 1]}]]}) == [2, 3]
+          and ev({"map": [[1, 2], [V("it"), V("it")]]}) == [True, True])
+    from core.lang.ops import kernel_docs
+    _ld = kernel_docs().get("list") or {}
+    check("list.kernel_docs", "list" in kernel_docs()
+          and "list" in str(_ld.get("doc", "")) and "{" in str(_ld.get("doc", "")),
+          _ld)
+
+    # 代码实参裸数组 = AND：元素不像条件时给编译告警（W_CODE_ARG_ARRAY_AND，软告警）
+    gw = base_game({"t": {"params": [],
+                          "body": {"map": [{"range": [2]}, [V("it"), V("idx")]]}}})
+    rw = compile_game(gw, "kt")
+    check("code_arg.and_trap_warning",
+          rw.ok and any(w.get("code") == "W_CODE_ARG_ARRAY_AND"
+                        for w in (rw.warnings or [])),
+          rw.warnings)
+    check("code_arg.and_trap_warning_hint",
+          any("list" in str(w.get("message")) and "and" in str(w.get("message"))
+              for w in (rw.warnings or [])), rw.warnings)
+    gw2 = base_game({"t": {"params": [],
+                           "body": {"map": [{"range": [2]},
+                                            {"list": [V("it"), V("idx")]}]}}})
+    rw2 = compile_game(gw2, "kt")
+    check("code_arg.list_ctor_no_warning", rw2.ok and not rw2.warnings, rw2.warnings)
+    gw3 = base_game({})
+    gw3["goal"]["win"] = [{"id": "w", "priority": 1, "for": "$side",
+                           "when": {"all": [V("pieces"),
+                                            [{"==": [V("it.side"), V("side")]},
+                                             {"!=": [V("it.side"), None]}]]}}]
+    rw3 = compile_game(gw3, "kt")
+    check("code_arg.legal_and_no_warning", rw3.ok and not rw3.warnings, rw3.warnings)
+    # 既有象棋 / 夹具：编译零告警不变（不误报）
+    from core.compiler import load_game as _load_game
+    _gx = compile_game(_load_game(ROOT / "games/xiangqi/game.json"), "xiangqi")
+    check("code_arg.xiangqi_zero_warnings", _gx.ok and not _gx.warnings,
+          _gx.warnings[:2])
+    from v4_fixtures import doubeast_game, gomoku_game as _gk, othello_game as _go
+    _warn_any = [len(compile_game(x, n).warnings or [])
+                 for n, x in (("gomoku", _gk()), ("othello", _go()), ("doubeast", doubeast_game()))]
+    check("code_arg.fixtures_zero_warnings", not any(_warn_any), _warn_any)
+
+
+# ── var 作用域静态校验（未知名 → E_REF_UNRESOLVED）────────────────────────
+def t_var_scope():
+    # 1) 根作用域已知名/def 形参/lambda 形参/let 绑定都放行
+    check("scope.root_known", ev(V("side")) == "red" and ev(V("opponent")) == "black"
+          and ev(V("board.width")) == 5 and ev({"len": V("pieces")}) == 0
+          and ev(V("turn.number")) == 1 and ev(V("game.sides.0")) == "red")
+    check("scope.def_params", ev(V("a"), a=3) == 3)
+    check("scope.let_bound",
+          ev({"let": {"bind": {"mine": 7}, "in": V("mine")}}) == 7)
+    check("scope.let_sequential_visible",
+          ev({"let": {"bind": {"p": 2, "q": {"*": [V("p"), 5]}}, "in": V("q")}}) == 10)
+    check("scope.lambda_params",
+          ev({"apply": [{"lambda": {"params": ["x", "y"], "body": {"+": [V("x"), V("y")]}}},
+                        {"x": 1, "y": 2}]}) == 3)
+    check("scope.dotted_head",
+          ev(V("a.0"), a=[9, 8]) == 9 and ev(V("a.nope.x"), a={"k": 1}) is None)
+    check("scope.predicate_it_idx",
+          ev({"map": [[10, 20], {"+": [V("it"), V("idx")]}]}) == [10, 21])
+
+    # 2) 未知名单段 → 编译错误（code/path/constraint/suggestion 齐全）
+    g = base_game({"t": {"params": [], "body": V("other")}})
+    e = errs_of(g)
+    hit = [x for x in e if x.get("code") == "E_REF_UNRESOLVED"]
+    check("scope.unknown_err", bool(hit) and "other" in str(hit[0].get("constraint")),
+          e[:1])
+    check("scope.unknown_path", bool(hit) and hit[0].get("path", "").endswith("body.var"),
+          hit[:1])
+    check("scope.unknown_suggest_opponent",
+          bool(hit) and "'opponent'" in str(hit[0].get("suggestion")), hit[:1])
+    check("scope.unknown_example",
+          bool(hit) and hit[0].get("example") == {"var": "opponent"}, hit[:1])
+
+    # 3) 带缺省值的数组形式同样校验（默认值只兜「路径缺失」，不兜「名字写错」）
+    g = base_game({"t": {"params": [], "body": {"var": ["other", 0]}}})
+    e2 = errs_of(g)
+    check("scope.unknown_default_form",
+          any(x.get("code") == "E_REF_UNRESOLVED" for x in e2), e2[:1])
+    g = base_game({"t": {"params": [], "body": {"var": ["side", 0]}}})
+    check("scope.known_default_form_ok", not errs_of(g))
+
+    # 4) 点路径取首段：未知名带路径也报错；已知名带路径放行
+    g = base_game({"t": {"params": [], "body": V("other.side")}})
+    check("scope.unknown_dotted", any(
+        x.get("code") == "E_REF_UNRESOLVED" and "other" in str(x.get("constraint"))
+        for x in errs_of(g)))
+    g = base_game({"t": {"params": [], "body": V("board.width")}})
+    check("scope.known_dotted_ok", not errs_of(g))
+
+    # 5) 作用域嵌套/遮蔽：let 里绑的名字走不出 let；外层同名可遮蔽
+    g = base_game({"t": {"params": [],
+                         "body": {"+": [{"let": {"bind": {"x": 1}, "in": V("x")}},
+                                        V("x")]}}})
+    e3 = errs_of(g)
+    check("scope.let_not_leaked", any(x.get("code") == "E_REF_UNRESOLVED" for x in e3),
+          e3[:1])
+    g = base_game({"t": {"params": [],
+                         "body": {"let": {"bind": {"side": "red"},
+                                          "in": {"let": {"bind": {"q": V("side")},
+                                                         "in": V("q")}}}}}})
+    check("scope.shadow_root_ok", not errs_of(g), errs_of(g)[:1])
+    # lambda 形参同样只在自己 body 内可见
+    g = base_game({"t": {"params": ["a"],
+                         "body": {"apply": [{"lambda": {"params": ["x"],
+                                                        "body": V("x")}},
+                                            {"x": 1}]}}})
+    check("scope.lambda_ok", not errs_of(g), errs_of(g)[:1])
+    g = base_game({"t": {"params": ["a"],
+                         "body": {"+": [{"apply": [{"lambda": {"params": ["x"],
+                                                               "body": V("x")}},
+                                                   {"x": 1}]},
+                                        V("x")]}}})
+    check("scope.lambda_not_leaked",
+          any(x.get("code") == "E_REF_UNRESOLVED" for x in errs_of(g)))
+    # 6) def 形参对其它 def 不可见（不会被串到别人的作用域里）
+    g = base_game({"f": {"params": ["only_here"], "body": V("only_here")},
+                   "g": {"params": [], "body": V("only_here")}})
+    check("scope.def_params_isolated",
+          any(x.get("code") == "E_REF_UNRESOLVED" and "only_here" in str(x.get("constraint"))
+              for x in errs_of(g)))
 
 
 # ── 几何 + 规则读（要真棋子/区域）───────────────────────────────────────
@@ -500,7 +636,7 @@ def t_compile_perf():
 
 
 def main() -> int:
-    for fn in (t_atoms, t_scope, t_collections, t_geometry, t_rule_read,
+    for fn in (t_atoms, t_scope, t_collections, t_var_scope, t_geometry, t_rule_read,
                t_state_writes, t_compile_errors, t_budget, t_compile_perf):
         try:
             fn()

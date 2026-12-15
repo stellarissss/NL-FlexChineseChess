@@ -377,6 +377,16 @@ def _o_concat(env, a):
     return out
 
 
+@_op("list", ("a", "b", "..."), variadic=True, min_args=0,
+     doc="构造列表字面量：{\"list\": [e1, e2, …]} 按位置求值并返回 [e1, e2, …]（可 0 项，得 []）。"
+         "用法要点：在谓词 / 代码实参位置（map/filter/any/all/… 的 expr，def 的 code 形参），"
+         "裸数组 [e1, e2] 表示「多个条件全都要成立」（等价 and），不是列表字面量；"
+         "要在那里返回数组（如坐标对 [x, y]）必须写 {\"list\": [e1, e2]}。"
+         "在普通表达式位置两者等价（推荐统一用 {\"list\": …} 以免位置一变就变味）")
+def _o_list(env, a):
+    return list(a)
+
+
 @_op("append", ("list", "item"), doc="列表末尾追加一项（返回新列表）")
 def _o_append(env, a):
     out = list(_seq(a[0]))

@@ -540,6 +540,66 @@ def t_fast_path_gate():
           (msg_t[:200], ar3.validation.get("warnings")))
 
 
+# ── 落点软警告：place 棋子没写 place_targets（ENG-P0-017）───────────────
+def _place_games():
+    """三份只差 place_targets / moves 的五子棋 5×5：软警告的对照组。"""
+    def _regions_and_empty(defs):
+        defs["empty_cells"] = {"params": [], "doc": "棋盘上所有空格",
+                               "body": {"filter": [{"region": "board"},
+                                                   {"==": [{"piece_at": {"var": "it"}},
+                                                           None]}]}}
+
+    # a) 显式 place_targets（=交付版五子棋写法）：不告警
+    a = gomoku_game(5)
+    _regions_and_empty(a["defs"])
+    a["pieces"]["stone"]["place_targets"] = {"empty_cells": {}}
+    # b) 无 place_targets、无 moves（=夹具五子棋：放哪都行）：只给软提示
+    b = gomoku_game(5)
+    # c) 有 place、无 place_targets、还写了 moves（=QA-LIVE-003 C2 黑白棋草稿）：
+    #    强提示（几乎一定是把 place 当移动类棋子写了）
+    c = gomoku_game(5)
+    _regions_and_empty(c["defs"])
+    c["pieces"]["stone"]["moves"] = [{"empty_cells": {}}]
+    return a, b, c
+
+
+def t_place_target_warning():
+    a, b, c = _place_games()
+
+    def _has_warn(d: dict, needle: str) -> bool:
+        return any(needle in w for w in (d.get("warnings") or []))
+
+    da = _run_selftest(_mk_selftest_root(a), 4)
+    check("place_warn.targets_declared_no_warn",
+          da.get("ok") is True and not _has_warn(da, "place_targets"),
+          da.get("warnings"))
+
+    db = _run_selftest(_mk_selftest_root(b), 4)
+    check("place_warn.no_targets_soft_warning",
+          db.get("ok") is True and _has_warn(db, "place_targets")
+          and _has_warn(db, "所有空格都是合法落点")
+          and not db.get("errors"), (db.get("ok"), db.get("warnings")))
+
+    dc = _run_selftest(_mk_selftest_root(c), 4)
+    check("place_warn.place_with_moves_strong_warning",
+          dc.get("ok") is True and _has_warn(dc, "还写了 moves")
+          and _has_warn(dc, "所有空格都会成为落点")
+          and not dc.get("errors"), (dc.get("ok"), dc.get("warnings")))
+
+    # 软警告不拦发布：validate 层看到 ok=True（只把 warning 带给上层）
+    import asyncio
+    from agent.workspace import Build
+    from agent.validate import run_validation
+    rootc = _mk_selftest_root(c)
+    bc = Build("v4g-place-warn", rootc)
+    bc.base_hashes = {}
+    resc = asyncio.run(run_validation(bc, "xiangqi", deep=False))
+    check("place_warn.does_not_block_validate",
+          resc.get("ok") is True
+          and any("place_targets" in str(w) for w in (resc.get("warnings") or [])),
+          (resc.get("ok"), str(resc.get("warnings"))[:200]))
+
+
 # ── 引擎通用性：三种玩法同一套内核/引擎 ────────────────────────────────
 def t_engine_generic():
     src = (ROOT / "core/lang/engine.py").read_text(encoding="utf-8")
@@ -559,7 +619,7 @@ def t_engine_generic():
 
 def main() -> int:
     for fn in (t_gomoku, t_othello, t_doubeast, t_engine_generic,
-               t_validation_gates, t_fast_path_gate):
+               t_validation_gates, t_fast_path_gate, t_place_target_warning):
         try:
             fn()
         except Exception as e:
