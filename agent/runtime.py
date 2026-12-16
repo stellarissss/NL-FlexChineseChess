@@ -60,7 +60,9 @@ RESULT_FILE = paths.RUNTIME_DIR / "last_job.json"
 # last_job.json 里滚动保留最近 N 个 job 的留痕（tools / last_tool_error / state /
 # summary / ts）：以前只留最后一个 job，失败 job（如 QA-LIVE-005 C2 耗尽 220 步）
 # 随后被下一条指令覆盖，事后查不到「它到底调了什么工具、最后错在哪」。
-RECENT_JOBS_KEEP = 5
+# ENG-P0-032（V4.1.1）：5 → 8（QA-LIVE-009 建议：KEEP=5 时 C1 的 loop_guard
+# 快照会被后续 job 滚掉，事后查不到循环截停证据）。
+RECENT_JOBS_KEEP = 8
 
 # ── validate 死结软熔断（纯逻辑，可独立单测） ──
 # P1-E：同一校验错误连报 22 次、80 步耗尽。这里只产出「引导文案」由主循环注入
@@ -337,6 +339,59 @@ LOOP_ABORT_READONLY_MSG = ("检测到只读调用循环，已自动截停（连�
 LOOP_ABORT_NO_TOOL_MSG = ("模型连续多轮未调用工具，已中止（无进展循环）；"
                           "本轮改动未发布，当前版本保持不变")
 
+# ── V4.1.1（ENG-P0-032）：LoopGuard 覆盖写类失败循环 + 无校验空转 ──────────
+# QA-LIVE-009 C2/C2b 暴露的两种「零误报但截停不住」的浪费形态：
+#   · C2：validate 硬错后连发 151 次 patch_rules（path 为空、全部 ERROR）——
+#     旧实现把「非只读调用」一律当推进（dispatch **之前** 就 on_progress 清零
+#     streak），失败的写调用也把只读计数洗回 0 → 耗到 335s 时间预算。
+#   · C2b：edit_file 103 次 + read_file 91 次交替「盲改—读回」，一直不
+#     compile/validate → 同样耗到 337.9s。
+# 对策（三层，仍保持零误报）：
+#   1) 成败区分：写类工具（write_file/patch_rules/edit_file/patch_config/…）
+#      只有**成功**（结果不以 ERROR/FAILED 开头）才算推进（on_progress）；
+#      失败不清只读 streak、不 epoch++。检查类（compile_rules/validate/finish/
+#      spawn_workers）调用即算「检查/推进」，清零只读 streak/阻塞步。
+#   2) 重复失败短路 LOOP_FAIL_REPEAT=3：同一「工具+规范化参数」连续 3 次返回
+#      相同失败签名（错误文本折叠空白），第 4 次起 before 直接短路（不再
+#      dispatch），返回 blocked JSON；计数 repeat_blocked。任何成功推进 /
+#      成功检查重置。被短路调用计入 blocked_steps，复用「连续 4 步无推进→
+#      aborted」机制 → 最坏约 3 次失败 + 4 步拦截就终止。
+#   3) 无校验空转 LOOP_STALE_SOFT=40 / LOOP_STALE_ABORT=56（**工具调用次数**，
+#      不是 step）：自上次 compile_rules/validate/finish 起，其它任何工具调用
+#      +1；三者之一的调用（无论成败）清零。达 40 注入一次提示（每 job 最多 1
+#      次），达 56 置 aborted（abort 文案见 LOOP_ABORT_STALE_MSG）。
+# 阈值依据（误报防护）：历史 24 个 done job 中「连续非 validate/compile/finish
+# 调用」最大 24（live7 job 1797362656957）→ 40 约 1.7 倍、56 约 2.3 倍；重复
+# 失败要求「同 key + 完全相同错误签名」连续 3 次，正常成功调用 / 换参数不触发。
+LOOP_FAIL_REPEAT = 3
+LOOP_STALE_SOFT = 40
+LOOP_STALE_ABORT = 56
+LOOP_FAIL_SIG_MAX = 400               # 失败签名截断（折叠空白后）
+LOOP_FAIL_MSG_SIG_MAX = 160           # 短路错误文案里的签名摘要上限
+# 检查类：调用即算「检查/推进」（清零只读 streak / 阻塞步），成败都算。
+LOOP_CHECK_TOOLS = {"compile_rules", "validate", "finish", "spawn_workers"}
+# 只有这三者的调用（无论成败）才清零 stale 计数（「距上次校验」的锚点）。
+LOOP_STALE_RESET_TOOLS = {"compile_rules", "validate", "finish"}
+
+LOOP_FAIL_REPEAT_MSG = ("同一调用已连续 {n} 次返回相同错误：{sig}；已拦截，"
+                        "修改参数或换工具（例：write_file 重写整份 game.json）后再试")
+LOOP_FAIL_REPEAT_HINT = ("不要再用相同参数调用同一工具。可改用 write_file 重写整份 "
+                         "games/<game>/game.json 后 compile_rules()/validate()，"
+                         "或修改参数/换工具后再试。")
+LOOP_STALE_SOFT_MSG = ("距上次 compile_rules/validate 已连续 {n} 次工具调用未见校验，"
+                       "疑似空转：请立即 compile_rules()→validate() 查看当前结果，"
+                       "不要继续盲改")
+LOOP_ABORT_STALE_MSG = ("长时间未重新校验（连续 {n} 次工具调用无 compile/validate），"
+                        "疑似空转循环，已截停；本轮改动未发布，当前版本保持不变")
+LOOP_ABORT_REPEAT_MSG = ("重复失败调用循环，已自动截停（连续 {n} 步调用被短路拦截、"
+                         "无任何推进）；本轮改动未发布，当前版本保持不变")
+
+
+def loop_fail_signature(result: Any) -> str:
+    """失败结果文本 → 可比较签名（折叠空白 + 截断）；空结果返回 ''。"""
+    r = result if isinstance(result, str) else str(result)
+    return " ".join(r.split())[:LOOP_FAIL_SIG_MAX]
+
 
 def loop_call_key(name: str, args: Optional[Dict[str, Any]] = None) -> str:
     """只读调用的规范化身份：工具名 + 键序无关 JSON 参数（不同参数不会误判重复）。"""
@@ -348,31 +403,44 @@ def loop_call_key(name: str, args: Optional[Dict[str, Any]] = None) -> str:
 
 
 class LoopGuard:
-    """跨全部只读工具的循环护栏（纯状态机：同步、无 await，适配并发只读 gather）。
+    """循环护栏（纯状态机：同步、无 await，适配并发只读 gather）。
 
-    用法（成对，只对 READ_ONLY_TOOLS 有意义）：
-      · before(name, args) -> Optional[str]：非 None = 拦截结果字符串（hard 或 dup），
-        直接当工具结果返回，不再 dispatch；
-      · after(name, args, result) -> str：记录 + 可能附加 soft notice；
-      · on_progress(name)：推进类（非只读）工具后调用 —— 清零连续计数 / dup 表、
-        epoch++、解除 hard；
-      · note_step(all_readonly, progressed)：每个「有工具调用」的模型回合收尾调用，
-        hard 下累计「整步无推进」的连续步数；
+    用法：
+      · before(name, args) -> Optional[str]：**所有工具**调用前调用。非 None =
+        拦下（直接用该字符串作工具结果，不再 dispatch）：重复失败短路（全部工具）、
+        只读 hard 软禁用 / 同 epoch 重复只读短路（仅 READ_ONLY_TOOLS）；
+      · after(name, args, result) -> str：只读工具（已 dispatch）后调用：记录 +
+        可能附加 soft notice；
+      · after_tool(name, args, result)：非只读工具（写类/检查类）dispatch 后调用：
+        V4.1.1 成败区分 —— 失败只记失败签名（不清只读 streak / 不 epoch++），
+        成功 on_progress；检查类调用即算「检查/推进」；
+      · on_progress(name)：真正成功的推进/检查后调用 —— 清零连续计数 / dup 表 /
+        失败表、epoch++、解除 hard，并标记本 step 有推进；
+      · note_check(name)：检查类工具调用（即使失败）→ 清零只读 streak/阻塞步；
+      · note_step(all_readonly, progressed=None)：每个「有工具调用」的模型回合收尾
+        调用（progressed 缺省读 guard 自己记的「本 step 是否有成功推进」）；
       · note_no_tool(validation_ok)：无工具回合计数（validation ok 时不计数）；
       · should_abort() / abort_check() / abort_reason：主循环据此断出并终止 job。
 
     统计字段：readonly_streak / readonly_max_streak / readonly_total / dup_blocked /
-    hard_blocked / soft_notices / blocked_steps / aborted / abort_reason / no_tool_streak。
+    hard_blocked / soft_notices / blocked_steps / aborted / abort_reason /
+    no_tool_streak / repeat_blocked / stale_calls / stale_aborted。
     """
 
     def __init__(self, soft: int = LOOP_READONLY_SOFT, hard: int = LOOP_READONLY_HARD,
                  dup: int = LOOP_DUP_LIMIT, abort_after: int = LOOP_ABORT_AFTER_BLOCKS,
-                 no_tool_limit: int = LOOP_NO_TOOL_LIMIT):
+                 no_tool_limit: int = LOOP_NO_TOOL_LIMIT,
+                 fail_repeat: int = LOOP_FAIL_REPEAT,
+                 stale_soft: int = LOOP_STALE_SOFT,
+                 stale_abort: int = LOOP_STALE_ABORT):
         self.soft = max(1, int(soft))
         self.hard = max(self.soft + 1, int(hard))
         self.dup = max(2, int(dup))
         self.abort_after = max(1, int(abort_after))
         self.no_tool_limit = max(1, int(no_tool_limit))
+        self.fail_repeat = max(2, int(fail_repeat))
+        self.stale_soft = max(1, int(stale_soft))
+        self.stale_abort = max(self.stale_soft + 1, int(stale_abort))
         self.reset()
 
     def reset(self):
@@ -382,18 +450,28 @@ class LoopGuard:
         self.dup_blocked = 0            # 重复只读被短路次数
         self.hard_blocked = 0           # hard 软禁用拦下的只读调用次数
         self.soft_notices = 0           # 附加 soft notice 的次数
-        self.blocked_steps = 0          # hard 下「整步只有只读」的连续步数
+        self.blocked_steps = 0          # 整步无推进且被拦（hard / 重复失败短路）的连续步数
         self.aborted = False
         self.abort_reason = ""
         self.no_tool_streak = 0         # 连续无工具回合数
         self.epoch = 0                  # 推进动作后自增（dup 计数按 epoch 隔离）
-        self.last_action = ""           # 最近一次 before 判定："" / "hard" / "dup"
+        self.last_action = ""           # 最近一次 before 判定："" / "hard" / "dup" / "repeat"
         self.last_notice = ""           # 最近一次 after 附的 soft notice
         self.last_warn = False          # 本次 after 是否跨越 soft 阈值（供 emit 一次）
         self._soft_warned = False
         self._counts: Dict[str, int] = {}
         self._cache: "OrderedDict[str, str]" = OrderedDict()
         self._cache_bytes = 0
+        # V4.1.1：重复失败短路 + 无校验空转 + 步级状态
+        self.repeat_blocked = 0         # 重复失败被短路次数
+        self.stale_calls = 0            # 自上次 compile/validate/finish 起的工具调用数
+        self.stale_aborted = False      # 是否因「无校验空转」截停
+        self.stale_notice = ""          # 待注入的 stale 软提示（每 job 最多 1 次）
+        self._fail_sig: Dict[str, str] = {}
+        self._fail_count: Dict[str, int] = {}
+        self._step_blocked = 0          # 当前 step 被护栏拦下的调用数（note_step 消费）
+        self._step_progressed = False   # 当前 step 是否有成功的推进/检查（note_step 消费）
+        self._stale_warned = False
 
     # ── 状态查询 ──
     def hard_active(self) -> bool:
@@ -443,6 +521,39 @@ class LoopGuard:
             "notice": LOOP_DUP_NOTICE, "result": cached,
         }, ensure_ascii=False)
 
+    def _repeat_payload(self, key: str, n: int) -> str:
+        """V4.1.1 重复失败短路结果（对所有工具生效，不再 dispatch）。"""
+        sig = self._fail_sig.get(key, "")
+        short = sig[:LOOP_FAIL_MSG_SIG_MAX] + (
+            "…" if len(sig) > LOOP_FAIL_MSG_SIG_MAX else "")
+        return json.dumps({
+            "ok": False, "blocked": True, "loop_guard": True,
+            "error": LOOP_FAIL_REPEAT_MSG.format(n=n, sig=short),
+            "repeat": n, "repeat_limit": self.fail_repeat,
+            "hint": LOOP_FAIL_REPEAT_HINT,
+        }, ensure_ascii=False)
+
+    def _note_stale(self, name: str) -> None:
+        """V4.1.1 无校验空转计数：只有 compile_rules/validate/finish 清零，其它调用 +1。"""
+        if name in LOOP_STALE_RESET_TOOLS:
+            self.stale_calls = 0
+            return
+        self.stale_calls += 1
+        if self.stale_calls >= self.stale_soft and not self._stale_warned:
+            self._stale_warned = True
+            self.stale_notice = LOOP_STALE_SOFT_MSG.format(n=self.stale_calls)
+        if self.stale_calls >= self.stale_abort and not self.aborted:
+            self.stale_aborted = True
+            self.aborted = True
+            if not self.abort_reason:
+                self.abort_reason = LOOP_ABORT_STALE_MSG.format(n=self.stale_calls)
+
+    def take_stale_notice(self) -> str:
+        """取出待注入的「长时间未校验」提示（取一次清空；每 job 最多 1 次）。"""
+        n = self.stale_notice
+        self.stale_notice = ""
+        return n
+
     def _attach_notice(self, result: Any, notice: str) -> Any:
         """把软阈值 notice 附到只读结果上（JSON 加 notice 键，纯文本追加一行）。"""
         if isinstance(result, str):
@@ -479,12 +590,24 @@ class LoopGuard:
 
     # ── 拦截 / 记录 ──
     def before(self, name: str, args: Optional[Dict[str, Any]] = None) -> Optional[str]:
-        """只读调用前调用。返回非 None = 拦下（直接用该字符串作工具结果）。
+        """所有工具调用前调用。返回非 None = 拦下（直接用该字符串作工具结果）。
 
-        推进类工具（不在 READ_ONLY_TOOLS 内）永远返回 None —— 不会被拦、不会死锁。
+        V4.1.1：
+          · 重复失败短路对**所有工具**生效：同一「工具+规范化参数」连续
+            LOOP_FAIL_REPEAT 次返回相同失败签名，第 4 次起直接短路；
+          · 只读工具再做 hard 软禁用 / 同 epoch 重复调用短路（V4.1 原逻辑）；
+          · 写类 / 检查类工具**永远不因只读计数被拦**（不死锁）。
         """
         self.last_action = ""
+        key = loop_call_key(name, args)
+        n_fail = self._fail_count.get(key, 0)
+        if n_fail >= self.fail_repeat:
+            self.repeat_blocked += 1
+            self._step_blocked += 1
+            self.last_action = "repeat"
+            return self._repeat_payload(key, n_fail)
         if name not in READ_ONLY_TOOLS:
+            self._note_stale(name)
             return None
         was_hard = self.hard_active()
         # 被拦下的尝试同样是「又在读」：连续计数照常累加（abort 文案要用它）
@@ -495,18 +618,20 @@ class LoopGuard:
         if was_hard:
             # 第 50 次仍放行，第 51 次起被软禁用（「之后的只读调用」）
             self.hard_blocked += 1
+            self._step_blocked += 1
             self.last_action = "hard"
             return self._hard_payload()
         if name != "eval_rule":
-            key = loop_call_key(name, args)
             n = self._counts.get(key, 0) + 1
             self._counts[key] = n
             while len(self._counts) > LOOP_KEYS_MAX:
                 self._counts.pop(next(iter(self._counts)))
             if n >= self.dup:
                 self.dup_blocked += 1
+                self._step_blocked += 1
                 self.last_action = "dup"
                 return self._dup_payload(key, n)
+        self._note_stale(name)
         return None
 
     def after(self, name: str, args: Optional[Dict[str, Any]] = None,
@@ -527,8 +652,13 @@ class LoopGuard:
             return self._attach_notice(result, self.last_notice)
         return result
 
-    def on_progress(self, name: str = "") -> None:
-        """推进类（非只读）工具后调用：清零连续计数 / dup 表、epoch++、解除 hard。"""
+    def note_check(self, name: str = "") -> None:
+        """检查类工具（compile_rules/validate/finish/spawn_workers）调用后调用。
+
+        V4.1.1：检查类「调用即算检查/推进」（成败都算）→ 清零只读 streak /
+        阻塞步 / 无工具计数、清 dup 表并 epoch++；但**不**清失败重复计数
+        （失败检查不算成功推进，见 after_tool / on_progress）。
+        """
         self.readonly_streak = 0
         self.blocked_steps = 0
         self.no_tool_streak = 0
@@ -539,26 +669,87 @@ class LoopGuard:
         self.epoch += 1
         self.last_action = ""
         self.last_notice = ""
+        self._step_progressed = True
+
+    def on_progress(self, name: str = "") -> None:
+        """推进类（写类成功 / 检查类成功）工具后调用：清零连续计数 / dup 表 /
+        失败表、epoch++、解除 hard，并标记本 step 有真正推进。"""
+        self.readonly_streak = 0
+        self.blocked_steps = 0
+        self.no_tool_streak = 0
+        self._soft_warned = False
+        self._counts.clear()
+        self._cache.clear()
+        self._cache_bytes = 0
+        self._fail_sig.clear()
+        self._fail_count.clear()
+        self.epoch += 1
+        self.last_action = ""
+        self.last_notice = ""
+        self._step_progressed = True
+
+    def after_tool(self, name: str, args: Optional[Dict[str, Any]],
+                   result: Any = "") -> None:
+        """非只读工具（写类 / 检查类）**dispatch 之后**调用（V4.1.1 成败区分）。
+
+        结果以 ERROR / FAILED 开头 = 失败（未推进）：
+          · 记录「同 key + 同错误签名」的连续次数（供 before 短路）；
+          · 不清只读 streak、不 epoch++；检查类仍按「检查」清零只读 streak。
+        成功：清掉该 key 的失败计数并 on_progress（清零 / epoch++ / 清失败表）。
+        """
+        r = result if isinstance(result, str) else str(result)
+        failed = r.startswith("ERROR") or r.startswith("FAILED")
+        key = loop_call_key(name, args or {})
+        if failed:
+            sig = loop_fail_signature(r)
+            if self._fail_sig.get(key) == sig:
+                self._fail_count[key] = self._fail_count.get(key, 0) + 1
+            else:
+                self._fail_sig[key] = sig
+                self._fail_count[key] = 1
+            while len(self._fail_count) > LOOP_KEYS_MAX:
+                k0 = next(iter(self._fail_count))
+                self._fail_count.pop(k0, None)
+                self._fail_sig.pop(k0, None)
+            if name in LOOP_CHECK_TOOLS:
+                self.note_check(name)
+            return
+        self._fail_sig.pop(key, None)
+        self._fail_count.pop(key, None)
+        # 成功推进（写类成功 / 检查类成功）：全量推进语义（含清失败表、epoch++）
+        self.on_progress(name)
 
     # ── 步/回合统计 ──
-    def note_step(self, all_readonly: bool = False, progressed: bool = False) -> int:
+    def note_step(self, all_readonly: bool = False, progressed: Optional[bool] = None) -> int:
         """每个「有工具调用」的模型回合收尾调用，返回当前 blocked_steps。
 
-        只有「已经进入 hard」且「整步只有只读调用（无任何推进动作）」才计步；
-        任何推进类调用 / 有进展的回合立刻把连续步数清零（防误报）。
+        V4.1.1：
+          · progressed=True（本 step 有成功的推进 / 检查；缺省读 guard 自己记的
+            标志，见 on_progress / note_check）→ 连续阻塞步清零；
+          · 否则只有「已进入只读 hard」或「本 step 有调用被护栏短路（hard/dup/
+            repeat）」才计一个阻塞步；任何推进动作/检查的回合立刻清零（防误报）。
         """
         self.no_tool_streak = 0
-        if progressed or not all_readonly:
+        blocked_this_step = self._step_blocked > 0
+        self._step_blocked = 0
+        if progressed is None:
+            progressed = self._step_progressed
+        self._step_progressed = False
+        if progressed:
             self.blocked_steps = 0
             return self.blocked_steps
-        if not self.hard_active():
+        if not (self.hard_active() or blocked_this_step):
             return self.blocked_steps
         self.blocked_steps += 1
         if self.blocked_steps >= self.abort_after:
             self.aborted = True
             if not self.abort_reason:
-                self.abort_reason = LOOP_ABORT_READONLY_MSG.format(
-                    n=self.readonly_streak)
+                if self.hard_active():
+                    self.abort_reason = LOOP_ABORT_READONLY_MSG.format(
+                        n=self.readonly_streak)
+                else:
+                    self.abort_reason = LOOP_ABORT_REPEAT_MSG.format(
+                        n=self.blocked_steps)
         return self.blocked_steps
 
     def note_no_tool(self, validation_ok: bool = False) -> bool:
@@ -591,6 +782,10 @@ class LoopGuard:
             "abort_reason": self.abort_reason,
             "no_tool_streak": self.no_tool_streak,
             "epoch": self.epoch,
+            # V4.1.1：写类失败循环 / 无校验空转
+            "repeat_blocked": self.repeat_blocked,
+            "stale_calls": self.stale_calls,
+            "stale_aborted": self.stale_aborted,
         }
 
 
@@ -678,8 +873,38 @@ class AgentRuntime:
 
     # ── 工具调用留痕（只用于事后诊断，不参与任何判定）──
     TOOL_ARG_MAX = 80            # 其它工具的参数摘要上限（既有口径）
+    TOOL_VALUE_MAX = 40          # patch_rules value 摘要上限（V4.1.1）
     EVAL_RULE_ARG_MAX = 160      # eval_rule 参数摘要（expr+bindings+scope）上限
     EVAL_RULE_RESULT_MAX = 120   # eval_rule 结果摘要（ok/value 或 error）上限
+
+    @classmethod
+    def _tool_note(cls, name: str, args: Any) -> str:
+        """普通工具的 tool_log.a 摘要（V4.1.1：写类工具留 path/value 便于复盘）。
+
+        QA-LIVE-009 P2：C2 的 151 次 patch_rules 在 tools[].a 里全是空串、
+        C2b 的 194 次 edit/read 只看得到路径，事后说不清它在改哪个 def。现在：
+          · patch_rules → `patch_rules path=<点分路径> value=<摘要>`（各自截断）；
+          · edit_file / write_file → `<tool> path=<路径>`；
+          · 其它工具保持既有 _snippet 口径（goal/path/name 截 120）。
+        全部再按 TOOL_ARG_MAX 截断。
+        """
+        a = args if isinstance(args, dict) else {}
+        if name == "patch_rules":
+            path = str(a.get("path") or "").strip()
+            bits = [f"patch_rules path={path}"]
+            if "value" in a:
+                try:
+                    vtxt = json.dumps(a.get("value"), ensure_ascii=False,
+                                      default=str, sort_keys=True)
+                except Exception:
+                    vtxt = str(a.get("value"))
+                if len(vtxt) > cls.TOOL_VALUE_MAX:
+                    vtxt = vtxt[:cls.TOOL_VALUE_MAX] + "…"
+                bits.append(f"value={vtxt}")
+            return (" ".join(bits))[:cls.TOOL_ARG_MAX]
+        if name in ("edit_file", "write_file"):
+            return f"{name} path={str(a.get('path') or '')}"[:cls.TOOL_ARG_MAX]
+        return cls._snippet({"name": name, "args": a})[:cls.TOOL_ARG_MAX]
 
     @classmethod
     def _eval_rule_note(cls, args: Any, result: str) -> str:
@@ -733,9 +958,9 @@ class AgentRuntime:
                         ok = False      # 求值失败 / 被护栏拦下（配额耗尽）
                 except Exception:
                     pass
-            elif name in READ_ONLY_TOOLS:
-                # ENG-P0-030：被 LoopGuard 拦下（hard 软禁用 / dup 短路）的只读调用
-                # 留痕 ok=false，事后只看 tool_log 就能数出「循环只读被拦了多少次」。
+            else:
+                # 被 LoopGuard 拦下（只读 hard 软禁用 / dup 短路 / V4.1.1 重复失败短路）
+                # 留痕 ok=false，事后只看 tool_log 就能数出「被护栏拦了多少次」。
                 try:
                     j = json.loads(r)
                     if isinstance(j, dict) and (j.get("blocked") is True
@@ -747,7 +972,7 @@ class AgentRuntime:
             if name == "eval_rule":
                 a = self._eval_rule_note(args or {}, r)
             else:
-                a = self._snippet({"name": name, "args": args or {}})[:self.TOOL_ARG_MAX]
+                a = self._tool_note(name, args or {})
             self.tool_log.append({
                 "n": lbl, "ok": ok,
                 "a": a,
@@ -799,7 +1024,8 @@ class AgentRuntime:
             return {}
         keys = ("readonly_streak", "readonly_max_streak", "readonly_total",
                 "dup_blocked", "hard_blocked", "soft_notices", "blocked_steps",
-                "aborted", "abort_reason", "no_tool_streak")
+                "aborted", "abort_reason", "no_tool_streak",
+                "repeat_blocked", "stale_calls", "stale_aborted")
         return {k: lg.get(k) for k in keys if k in lg}
 
     @staticmethod
@@ -1001,6 +1227,7 @@ class AgentRuntime:
                     continue
 
                 hard_before = loop_guard.hard_blocked
+                repeat_before = loop_guard.repeat_blocked
                 # 只读工具并发执行，写操作串行，保证依赖顺序
                 if all(c["name"] in READ_ONLY_TOOLS for c in calls):
                     for c in calls:
@@ -1030,6 +1257,18 @@ class AgentRuntime:
                               f"只读循环硬上限：本步拦下 {blocked_now} 次只读调用"
                               f"（连续 {loop_guard.readonly_streak} 次未推进）",
                               LOOP_HARD_USER_MSG[:160])
+                # V4.1.1：重复失败短路（写类/检查类同错第 4 次起直接拦截）→ emit 留痕
+                repeat_now = loop_guard.repeat_blocked - repeat_before
+                if repeat_now > 0:
+                    self.emit("warn", f"重复失败护栏短路 {repeat_now} 次调用",
+                              "同一调用连续返回相同错误（第 %d 次起拦截）；"
+                              "改参数或 write_file 重写整份 game.json"
+                              % loop_guard.fail_repeat)
+                # V4.1.1：无校验空转软提示（每 job 最多 1 次）
+                stale_tip = loop_guard.take_stale_notice()
+                if stale_tip and not ctx.finished:
+                    self.emit("warn", "长时间未校验，疑似空转", stale_tip[:160])
+                    messages.append({"role": "user", "content": stale_tip})
                 # soft 提示：每个 job 最多注入 2 次（第二次要连续数再涨 10），别撑大上下文
                 if (all_ro and not ctx.finished
                         and loop_guard.readonly_streak >= loop_guard.soft
@@ -1045,9 +1284,16 @@ class AgentRuntime:
                     self.emit("warn",
                               f"只读探索连续 {loop_guard.readonly_streak} 次未推进"
                               f"（软阈值 {loop_guard.soft}）", tip[:160])
-                loop_guard.note_step(all_readonly=all_ro, progressed=not all_ro)
+                # V4.1.1：progressed 缺省由 guard 判定（本 step 是否出现成功推进/检查）
+                loop_guard.note_step(all_readonly=all_ro)
                 if loop_guard.should_abort():
-                    self.emit("warn", "只读调用循环，已自动截停", loop_guard.abort_reason[:200])
+                    if loop_guard.stale_aborted:
+                        _wtxt = "长时间未校验，疑似空转，已自动截停"
+                    elif loop_guard.hard_active():
+                        _wtxt = "只读调用循环，已自动截停"
+                    else:
+                        _wtxt = "重复失败调用循环，已自动截停"
+                    self.emit("warn", _wtxt, loop_guard.abort_reason[:200])
                     break
 
                 # validate 死结软熔断：仅在本步真跑了 validate 时观测（避免把上一步
@@ -1130,13 +1376,15 @@ class AgentRuntime:
                                 args: Dict[str, Any],
                                 eval_guard: Optional[EvalRuleGovernor] = None,
                                 loop_guard: Optional[LoopGuard] = None) -> str:
-        """工具分发的两道护栏（ENG-P0-030 起）：
+        """工具分发的两道护栏（ENG-P0-030 / ENG-P0-032 V4.1.1）：
 
-          · LoopGuard（跨全部只读工具）：hard 软禁用 / 同一调用重复短路；
+          · LoopGuard（跨全部工具）：重复失败短路（全部工具）/ 只读 hard 软禁用 /
+            同 epoch 重复只读短路 / 写类失败不算推进 / 无校验空转；
           · EvalRuleGovernor（只管 eval_rule）：连续自测 / 单 job 总配额 / 重复表达式。
 
         推进类工具（write_file / patch_rules / edit_file / compile_rules / validate /
-        finish / spawn_workers …）**永远不被拦** → 不会死锁。
+        finish / spawn_workers …）**永远不因只读计数被拦** → 不会死锁；但同一调用
+        连续返回相同错误达 LOOP_FAIL_REPEAT 次后会被短路（改参数/换工具即可解开）。
         eval_guard / loop_guard 可显式传入（工人用各自独立实例，避免并发互相累加）；
         缺省用 self._eval_guard / self._loop_guard（兼容旧 2–3 参直调）。
         """
@@ -1144,14 +1392,15 @@ class AgentRuntime:
         eguard = eval_guard if eval_guard is not None else self._eval_guard
         args = args or {}
 
+        # ① 所有工具的统一入口：重复失败短路（V4.1.1）+ 只读 hard/dup（仅只读）
+        blocked = lguard.before(name, args)
+        if blocked is not None:
+            why = {"hard": "只读探索达硬上限", "dup": "重复只读调用",
+                   "repeat": "重复失败调用"}.get(lguard.last_action, "循环护栏")
+            self.emit("warn", f"循环护栏拦截（{why}）", blocked[:160])
+            return blocked
+
         if name in READ_ONLY_TOOLS:
-            # ① 只读循环护栏（hard 软禁用 / 重复调用短路）：拦下就不再 dispatch
-            blocked = lguard.before(name, args)
-            if blocked is not None:
-                why = ("只读探索达硬上限" if lguard.last_action == "hard"
-                       else "重复只读调用")
-                self.emit("warn", f"只读护栏拦截（{why}）", blocked[:160])
-                return blocked
             # ② eval_rule 再走自测收敛护栏（顺序：先 LoopGuard 后 eval 配额）
             if name == "eval_rule":
                 b2 = eguard.before(args)
@@ -1174,12 +1423,15 @@ class AgentRuntime:
                           f"（软阈值 {lguard.soft}）", (lguard.last_notice or "")[:160])
             return r
 
-        # ③ 推进类工具：解除 hard、清零连续只读、epoch++；eval 连续计数也清零
-        #（总配额不清零）。放在 dispatch 之前 —— 只要模型开始推进（哪怕这次写失败）
-        # 就不再算「循环只读」，避免误截停。
-        lguard.on_progress(name)
+        # ③ 写类 / 检查类：dispatch **之后** 再按成败判定（V4.1.1 成败区分）：
+        #    · 写类失败（ERROR/FAILED）= 未推进：不清只读 streak / 不 epoch++，
+        #      只累计「同 key 同错误」计数（供第 4 次起短路）；
+        #    · 写类成功 = on_progress；检查类调用即算「检查/推进」；
+        #    · EvalRuleGovernor.observe_other 仍只对非只读工具清零（旧语义）。
+        r = await dispatch(ctx, name, args)
+        lguard.after_tool(name, args, r)
         eguard.observe_other(name, getattr(ctx, "writes", None))
-        return await dispatch(ctx, name, args)
+        return r
 
     async def _run_tool(self, ctx: ToolContext, call: Dict[str, Any]) -> str:
         name = call["name"]
@@ -1273,12 +1525,17 @@ class AgentRuntime:
                     messages.append({"role": "tool", "tool_call_id": c["id"], "content": r})
                     if ctx.reported:
                         break
-                # 工人侧循环截停判定（别让 worker 在只读循环里耗到 MAX_WORKER_STEPS）
+                # 工人侧循环截停判定（别让 worker 在只读/失败/空转循环里耗到 MAX_WORKER_STEPS）
+                # V4.1.1：progressed 缺省由 guard 判定（写类成功 / 检查类才算推进）
                 w_all_ro = all(c["name"] in READ_ONLY_TOOLS for c in calls)
-                w_loop.note_step(all_readonly=w_all_ro, progressed=not w_all_ro)
+                w_stale = w_loop.take_stale_notice()
+                if w_stale:
+                    self.emit("warn", f"工人 {wid} 长时间未校验", w_stale[:160])
+                    messages.append({"role": "user", "content": w_stale})
+                w_loop.note_step(all_readonly=w_all_ro)
                 if w_loop.should_abort():
-                    self.emit("warn", f"工人 {wid} 只读循环截停",
-                              f"连续只读 {w_loop.readonly_streak} 次未推进（本工人已中止）")
+                    self.emit("warn", f"工人 {wid} 循环截停",
+                              (w_loop.abort_reason or "")[:200])
                     break
             if w_loop.should_abort():
                 summary = f"循环截停：{w_loop.abort_reason}"
@@ -1879,22 +2136,159 @@ AGENT = AgentRuntime()
 
 
 
+def _session_shape(session) -> Dict[str, Any]:
+    """当前 session 引擎的「棋种结构摘要」（hot_publish 判是否换了棋种形态用）。
+
+    只读：从 new_state() 取 board 宽高 / 先手 / setup 棋子类型，从引擎取
+    interaction / 声明棋子类型（rules.pieces 键）/ 开局可行动方
+    （actable_sides(new_state)）。任何字段拿不到都退化为 0/空（由
+    _shape_change_diff 做「信息不全不重置」兜底）。
+    """
+    out: Dict[str, Any] = {"width": 0, "height": 0, "interaction": "",
+                           "sides": [], "types": [], "first": ""}
+    try:
+        eng = getattr(session, "engine", None)
+    except Exception:
+        eng = None
+    if eng is None:
+        return out
+    try:
+        st = eng.new_state() or {}
+    except Exception:
+        st = {}
+    if not isinstance(st, dict):
+        st = {}
+    board = st.get("board") if isinstance(st.get("board"), dict) else {}
+    try:
+        geom = (((getattr(session, "configs", None) or {}).get("board") or {})
+                .get("geometry") or {})
+    except Exception:
+        geom = {}
+    try:
+        out["width"] = int(board.get("width") or geom.get("width")
+                           or st.get("width") or 0)
+        out["height"] = int(board.get("height") or geom.get("height")
+                            or st.get("height") or 0)
+    except Exception:
+        out["width"] = out["height"] = 0
+    try:
+        inter = str(getattr(eng, "interaction", "") or "")
+    except Exception:
+        inter = ""
+    if not inter:
+        try:
+            inter = str((session.meta() or {}).get("interaction") or "")
+        except Exception:
+            inter = ""
+    out["interaction"] = inter
+    sides: List[str] = []
+    try:
+        fn = getattr(eng, "actable_sides", None)
+        if fn is not None:
+            sides = [s for s in (fn(st) or []) if isinstance(s, str) and s]
+    except Exception:
+        sides = []
+    if not sides:
+        cur = st.get("current_turn")
+        sides = [cur] if isinstance(cur, str) and cur else []
+    out["sides"] = sorted(set(sides))
+    declared: List[str] = []
+    try:
+        pdef = getattr(getattr(eng, "rules", None), "pieces", None)
+        if isinstance(pdef, dict):
+            declared = [str(k) for k in pdef.keys()]
+    except Exception:
+        declared = []
+    setup_types = [str(p.get("type")) for p in (st.get("pieces") or [])
+                   if isinstance(p, dict) and p.get("type")]
+    out["types"] = sorted({t for t in (declared + setup_types) if t})
+    cur = st.get("current_turn")
+    out["first"] = str(cur) if isinstance(cur, str) else ""
+    return out
+
+
+def _shape_change_diff(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
+    """old/new 结构摘要的差异描述；无差异 / 信息不全（无法判定）返回 []。"""
+    if not old or not new:
+        return []
+    if not (old.get("width") and new.get("width") and old.get("height")
+            and new.get("height") and old.get("interaction")
+            and new.get("interaction") and old.get("first") and new.get("first")):
+        return []
+    diffs: List[str] = []
+    if (old.get("width"), old.get("height")) != (new.get("width"), new.get("height")):
+        diffs.append("棋盘 %sx%s→%sx%s" % (old.get("width"), old.get("height"),
+                                           new.get("width"), new.get("height")))
+    if old.get("interaction") != new.get("interaction"):
+        diffs.append("交互 %s→%s" % (old.get("interaction"), new.get("interaction")))
+    if list(old.get("sides") or []) != list(new.get("sides") or []):
+        diffs.append("可行动方 %s→%s" % ("/".join(old.get("sides") or []) or "-",
+                                       "/".join(new.get("sides") or []) or "-"))
+    if list(old.get("types") or []) != list(new.get("types") or []):
+        diffs.append("棋子类型 %s→%s" % (",".join(old.get("types") or []) or "-",
+                                       ",".join(new.get("types") or []) or "-"))
+    if old.get("first") != new.get("first"):
+        diffs.append("先手 %s→%s" % (old.get("first"), new.get("first")))
+    return diffs
+
+
 def hot_publish(session, rules_changed: bool, layout_changed: bool,
                 emit) -> Dict[str, Any]:
-    """发布编排（模块级，可独立测试）：任何改动都热并入当前对局，绝不自动重开。
+    """发布编排（模块级，可独立测试）。
 
-    2026-11-07 架构决策：重开对局只允许「某方胜利 / 玩家手动」两条途径
-    （main.py 的 /api/restart、/api/reset_configs、/api/rpg/reset_battle）。
-    Agent 发布一律走这里。session.reload(full=False) 已从磁盘读回棋谱/回合/
-    棋子并同步标签；hot_merge 只补结构性差异：
-      · 摆子(initial)改动 -> 按作弊语义更新存活棋子位置；
-      · 规则/引擎/名字改动 -> 只并入新字段，绝不拉回玩家已走动的棋子。
-      · 任何发布 -> 再按 id 把活局 type 对齐 active 期望（只 type/name），
-        避免基线污染导致 adopt 没被调用时换子静默失效。
+    2026-11-07 架构决策（ENG-P0-032 V4.1.1 补充「换棋种形态」例外）：
+    重开对局原则上只允许「某方胜利 / 玩家手动」两条途径（main.py 的
+    /api/restart、/api/reset_configs、/api/rpg/reset_battle），Agent 发布走这里。
+      · 同棋种形态（old_shape == new_shape）→ 照旧热并入：session.reload(full=False)
+        后 hot_merge 只补结构性差异（摆子/规则/名字/兵种对齐），绝不拉回玩家已走
+        动的棋子；另加兜底：空局（move_history 为空）且 current_turn 与先手不一致时
+        校正回先手。
+      · 换棋种形态（棋盘宽高 / interaction / 开局可行动方 / 棋子类型集合 / 先手
+        任一变化）→ hot_merge 的 protected 会保留旧 current_turn（QA-LIVE-009 C3：
+        五子棋 first=black 活局切斗兽棋 first=red 后红方被拒「本回合由 AI 接管中」、
+        AI 抢走第 1 手），因此直接 session.reset() 切到新棋种开局，
+        merged["reset"]=True 并 emit info。**不清上下文笔记**（笔记只在
+        /api/restart 与回滚时清；这里是发布兼容重置）。
     """
+    old_shape = _session_shape(session)
     session.reload(full=False)
+    new_shape = _session_shape(session)
+    shape_diff = _shape_change_diff(old_shape, new_shape)
+    if shape_diff:
+        session.reset()
+        emit("info", "棋种结构已改变（" + "，".join(shape_diff)
+             + "），活局已切换为新棋种开局（上下文笔记保留）")
+        return {"ok": True, "reset": True, "shape_changed": shape_diff,
+                "old_shape": old_shape, "new_shape": new_shape,
+                "layout": {"ok": True, "noop": False, "reset": True, "reason": ""},
+                "config": {"ok": True, "added": [], "updated": [],
+                           "protected": []}}
+
     merged = session.hot_merge(layout_changed=layout_changed,
                                rules_changed=rules_changed)
+    merged["reset"] = False
+    # V4.1.1 兜底：同形态空局（还没走过任何一步）若回合与先手不一致，校正回先手，
+    # 避免开局先手残留锁死人类（C3 同源问题的轻量兜底）。
+    try:
+        st = session.state if isinstance(session.state, dict) else {}
+        new_first = str(new_shape.get("first") or "")
+        if (new_first and not (st.get("move_history") or [])
+                and st.get("current_turn") != new_first):
+            old_turn = st.get("current_turn")
+            st["current_turn"] = new_first
+            ts = st.get("turn_steps")
+            if isinstance(ts, dict) and ts.get("side") != new_first:
+                ts["side"] = new_first
+                ts["used"] = 0
+            try:
+                session._write_state(st)
+            except Exception:
+                pass
+            session.state_rev = getattr(session, "state_rev", 0) + 1
+            emit("info", "活局尚未开局且回合与先手不一致，已校正 current_turn %s→%s"
+                 % (old_turn, new_first))
+    except Exception:
+        pass
     lay = merged.get("layout") or {}
     cfg = merged.get("config") or {}
 

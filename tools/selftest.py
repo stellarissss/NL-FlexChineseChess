@@ -218,6 +218,10 @@ def opening_no_action_errors(eng, state) -> list:
     hint = stuck_hints(eng, state, sides)
     if hint:
         msg += "\n" + hint
+    # ENG-P0-032（V4.1.1）：末尾补通用恢复建议（不含棋种名），避免 Agent 在硬错后
+    # 用连续 patch_rules 试错把时间预算烧光（QA-LIVE-009 C2）。
+    msg += ("\n修改建议：按上面排查顺序修；若同一错误反复出现，优先用 write_file "
+            "整体重写 game.json（而非连续 patch_rules 试错）。")
     errs.append(msg)
     return errs
 

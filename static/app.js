@@ -192,7 +192,7 @@ class XiangqiBoard extends HTMLElement {
         </div>
 
         <header class="header">
-            <h1 id="game-title">无限制象棋<span class="version-badge" title="AI Agent 驱动版"><b>v4.1</b></span></h1>
+            <h1 id="game-title">无限制象棋<span class="version-badge" title="AI Agent 驱动版"><b>v4.1.1</b></span></h1>
             <div class="header-actions">
                 <span id="turn-indicator">红方回合</span>
                 <button id="btn-settings" class="btn-icon" title="设置">⚙</button>

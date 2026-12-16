@@ -465,10 +465,11 @@ def t_budget_and_tool_log():
           and "E_REF_UNRESOLVED" in str(d.get("last_tool_error") or ""),
           {k: str(d.get(k))[:120] for k in ("tools", "last_tool_error")})
 
-    # 滚动留痕（ENG-P0-022）：连续 7 个 job 各 persist 一次 → recent_jobs 只留最近 5 个
-    # （最新在前），每项都带 tools/last_tool_error/state/summary/ts；早期的被淘汰。
+    # 滚动留痕（ENG-P0-022 / ENG-P0-032 V4.1.1）：连续 8 个 job 各 persist 一次 →
+    # recent_jobs 保留最近 RECENT_JOBS_KEEP=8 个（最新在前），每项都带
+    # tools/last_tool_error/state/summary/ts；更早的才会被挤出去。
     ar.job_id = "1700000000000"
-    ar.persist()  # 先让当前 job 进入 recent_jobs，后面 7 个把它挤出去
+    ar.persist()  # 先让当前 job 进入 recent_jobs
     for i in range(1, 8):
         ar.job_id = f"17000000000{i}"
         ar.state = "running" if i < 7 else "done"
@@ -480,9 +481,9 @@ def t_budget_and_tool_log():
         ar.persist()
     d2 = rt.AgentRuntime.restore("170000000007") or {}
     rj = d2.get("recent_jobs") or []
-    want_ids = [f"17000000000{i}" for i in (7, 6, 5, 4, 3)]
+    want_ids = [f"17000000000{i}" for i in (7, 6, 5, 4, 3, 2, 1)] + ["1700000000000"]
     check("toollog.recent_jobs_roll",
-          isinstance(rj, list) and len(rj) == rt.RECENT_JOBS_KEEP == 5
+          isinstance(rj, list) and len(rj) == rt.RECENT_JOBS_KEEP == 8
           and [x.get("job_id") for x in rj] == want_ids
           and all({"tools", "last_tool_error", "state", "summary", "ts"} <= set(x)
                   for x in rj)
@@ -490,6 +491,20 @@ def t_budget_and_tool_log():
           and "E7" in str(rj[0].get("last_tool_error"))
           and rj[0].get("summary") == "job-7 摘要",
           [(x.get("job_id"), len(x.get("tools") or [])) for x in rj])
+    # 再滚 1 个 job（共 9 个）→ 最早的 1700000000000 被挤出，仍只留 8 个
+    ar.job_id = "170000000008"
+    ar.state = "done"
+    ar.summary = "job-8 摘要"
+    ar.tool_log = []
+    ar.persist()
+    d2b = rt.AgentRuntime.restore("170000000008") or {}
+    rjb = d2b.get("recent_jobs") or []
+    check("toollog.recent_jobs_roll_evicts_oldest",
+          len(rjb) == rt.RECENT_JOBS_KEEP == 8
+          and [x.get("job_id") for x in rjb]
+          == [f"17000000000{i}" for i in (8, 7, 6, 5, 4, 3, 2, 1)]
+          and "1700000000000" not in [x.get("job_id") for x in rjb],
+          [x.get("job_id") for x in rjb])
     check("toollog.recent_jobs_top_compat",
           d2.get("job_id") == "170000000007"
           and len(d2.get("tools") or []) == 2
@@ -1320,12 +1335,623 @@ def t_loop_guard_main_loop():
            "validation", "validations", "loop_guard"} <= set(d), sorted(d))
 
 
+def t_loop_guard_v411():
+    """ENG-P0-032（V4.1.1）：LoopGuard 覆盖写类失败循环 / 无校验空转 / 文案留痕。
+
+    覆盖：
+      ① 同 key 同错 3 次后第 4 次短路（不再 dispatch）+ 成功调用重置 + 换签名重置 +
+         空白折叠；短路计入 blocked_steps，连续 4 步 → aborted；
+      ② 非校验调用 39 不提示 / 40 提示（每 job 最多 1 次）/ 55 不 abort / 56 abort；
+      ③ validate/compile/finish 调用清零 stale（无论成败）；
+      ④ 正常序列（写→读→写→compile→validate→finish）不触发任何拦截；
+      ⑤ dispatch 失败的写调用不清只读 streak / 不 epoch++；成功写 / 检查类才推进；
+      ⑥ 主循环级：C2 型 patch_rules 空 path 循环 ~7 步截停；C2b 型 edit/read 空转 56 步截停；
+      ⑦ 留痕与文案：_note_tool 记 path/value、patch_rules 空 path 新文案、
+         selftest 恢复建议、快照新字段。
+    """
+    import agent.runtime as rt
+    from agent.runtime import LoopGuard
+    from agent.workspace import Build, _hash_tree
+
+    check("loop411.constants_sane",
+          rt.LOOP_FAIL_REPEAT == 3 and rt.LOOP_STALE_SOFT == 40
+          and rt.LOOP_STALE_ABORT == 56
+          and rt.LOOP_STALE_SOFT < rt.LOOP_STALE_ABORT
+          and {"compile_rules", "validate", "finish", "spawn_workers"}
+          <= rt.LOOP_CHECK_TOOLS
+          and rt.LOOP_STALE_RESET_TOOLS == {"compile_rules", "validate", "finish"},
+          (rt.LOOP_FAIL_REPEAT, rt.LOOP_STALE_SOFT, rt.LOOP_STALE_ABORT))
+
+    # ① 重复失败短路：同 key 同错 3 次后第 4 次起 before 直接短路口（不再 dispatch）
+    g = LoopGuard()
+    args = {"path": "defs.x", "value": 1}
+    ERR = "ERROR: path 不能为空。必须提供点分路径（首段为语义分区）……"
+    before_vals = []
+    for _ in range(3):
+        before_vals.append(g.before("patch_rules", args))
+        g.after_tool("patch_rules", args, ERR)
+    check("loop411.fail_repeat_first_three_pass",
+          all(v is None for v in before_vals) and g.repeat_blocked == 0
+          and g.readonly_streak == 0 and g.epoch == 0,
+          (before_vals, g.repeat_blocked, g.epoch))
+    b4 = g.before("patch_rules", args)
+    j4 = json.loads(b4) if b4 else {}
+    check("loop411.fail_repeat_fourth_short_circuit",
+          j4.get("ok") is False and j4.get("blocked") is True
+          and j4.get("loop_guard") is True
+          and "同一调用已连续 3 次返回相同错误" in str(j4.get("error"))
+          and "write_file" in str(j4.get("error"))
+          and j4.get("repeat") == 3 and g.repeat_blocked == 1,
+          (j4, g.repeat_blocked))
+    # 成功调用重置失败计数（同一 key 重新计）
+    g2 = LoopGuard()
+    for _ in range(3):
+        g2.before("patch_rules", args)
+        g2.after_tool("patch_rules", args, ERR)
+    g2.after_tool("patch_rules", args, "OK 已定点 patch games/xiangqi/game.json 的 defs.x")
+    check("loop411.fail_repeat_reset_by_success",
+          g2.before("patch_rules", args) is None and g2._fail_count == {},
+          (g2.repeat_blocked, g2._fail_count))
+    # 换错误签名 / 换参数 → 重新计（不误判）
+    g3 = LoopGuard()
+    g3.before("patch_rules", args)
+    g3.after_tool("patch_rules", args, "ERROR: 第一种错误")
+    g3.before("patch_rules", args)
+    g3.after_tool("patch_rules", args, "ERROR: 第二种错误")
+    g3.before("patch_rules", args)
+    g3.after_tool("patch_rules", args, "ERROR: 第二种错误")
+    check("loop411.fail_repeat_sig_change_resets",
+          g3.before("patch_rules", args) is None and g3.repeat_blocked == 0,
+          (g3._fail_count, g3.repeat_blocked))
+    # 折叠空白：换行/多空格视为同一签名
+    g3b = LoopGuard()
+    for sig in ("ERROR:  A\nB", "ERROR: A   B", "ERROR: A B"):
+        g3b.before("patch_rules", args)
+        g3b.after_tool("patch_rules", args, sig)
+    check("loop411.fail_repeat_whitespace_folded",
+          g3b.before("patch_rules", args) is not None and g3b.repeat_blocked == 1,
+          g3b.repeat_blocked)
+    # 不同参数 = 不同 key（不误判）
+    g3c = LoopGuard()
+    for i in range(3):
+        g3c.before("patch_rules", {"path": f"defs.x{i}", "value": 1})
+        g3c.after_tool("patch_rules", {"path": f"defs.x{i}", "value": 1}, ERR)
+    check("loop411.fail_repeat_different_args_ok",
+          g3c.before("patch_rules", {"path": "defs.other", "value": 1}) is None,
+          g3c.repeat_blocked)
+    # 被短路计入 blocked_steps：连续 4 步 → aborted（重复失败文案）
+    g5 = LoopGuard()
+    for _ in range(3):
+        g5.before("patch_rules", args)
+        g5.after_tool("patch_rules", args, ERR)
+    for _ in range(rt.LOOP_ABORT_AFTER_BLOCKS - 1):
+        assert g5.before("patch_rules", args) is not None
+        g5.note_step(all_readonly=False)
+    check("loop411.fail_repeat_blocked_steps_not_abort_yet",
+          g5.blocked_steps == rt.LOOP_ABORT_AFTER_BLOCKS - 1 and g5.aborted is False,
+          (g5.blocked_steps, g5.aborted))
+    assert g5.before("patch_rules", args) is not None
+    g5.note_step(all_readonly=False)
+    check("loop411.fail_repeat_aborts_after_4_blocked_steps",
+          g5.aborted is True and g5.abort_check() is True
+          and "重复失败调用循环，已自动截停" in g5.abort_reason
+          and "本轮改动未发布，当前版本保持不变" in g5.abort_reason,
+          g5.abort_reason)
+
+    # ② 无校验空转：39 不提示 / 40 提示（每 job 1 次）/ 55 不 abort / 56 abort
+    gs = LoopGuard()
+    for i in range(39):
+        check_ok = gs.before("write_file", {"path": f"f{i}", "content": "x"}) is None
+        assert check_ok
+    check("loop411.stale_no_notice_at_39",
+          gs.stale_calls == 39 and gs.stale_notice == "" and gs.aborted is False
+          and gs.stale_aborted is False, (gs.stale_calls, gs.aborted))
+    gs.before("write_file", {"path": "f39", "content": "x"})
+    tip = gs.take_stale_notice()
+    check("loop411.stale_soft_notice_at_40",
+          gs.stale_calls == 40 and tip
+          and "距上次 compile_rules/validate 已连续 40 次工具调用未见校验" in tip
+          and "compile_rules()→validate()" in tip
+          and gs.take_stale_notice() == "" and gs.aborted is False,
+          (gs.stale_calls, tip))
+    for i in range(40, 55):
+        gs.before("write_file", {"path": f"f{i}", "content": "x"})
+    check("loop411.stale_no_abort_at_55",
+          gs.stale_calls == 55 and gs.aborted is False and gs.stale_aborted is False
+          and gs.take_stale_notice() == "",
+          (gs.stale_calls, gs.aborted))
+    gs.before("write_file", {"path": "f55", "content": "x"})
+    check("loop411.stale_abort_at_56",
+          gs.stale_calls == 56 and gs.aborted is True and gs.stale_aborted is True
+          and "长时间未重新校验（连续 56 次工具调用无 compile/validate）" in gs.abort_reason
+          and "疑似空转循环，已截停" in gs.abort_reason
+          and "本轮改动未发布，当前版本保持不变" in gs.abort_reason,
+          (gs.stale_calls, gs.abort_reason))
+
+    # ③ validate / compile / finish 调用（无论成败）清零 stale
+    gc = LoopGuard()
+    for i in range(45):
+        gc.before("patch_rules", {"path": f"defs.x{i}", "value": i})
+    check("loop411.stale_reaches_soft", gc.stale_calls == 45 and gc.stale_notice != "",
+          gc.stale_calls)
+    assert gc.before("validate", {}) is None
+    check("loop411.stale_reset_by_validate", gc.stale_calls == 0, gc.stale_calls)
+    for i in range(30):
+        gc.before("read_file", {"path": f"r{i}"})
+    check("loop411.stale_counts_readonly_too", gc.stale_calls == 30, gc.stale_calls)
+    assert gc.before("compile_rules", {}) is None
+    check("loop411.stale_reset_by_compile", gc.stale_calls == 0, gc.stale_calls)
+    for i in range(20):
+        gc.before("patch_rules", {"path": f"defs.y{i}", "value": i})
+    assert gc.before("finish", {}) is None
+    check("loop411.stale_reset_by_finish",
+          gc.stale_calls == 0 and gc.aborted is False, gc.stale_calls)
+    # 失败的 validate（FAILED）同样清零 stale（无论成败）
+    gf = LoopGuard()
+    for i in range(10):
+        gf.before("patch_rules", {"path": f"defs.z{i}", "value": i})
+    assert gf.before("validate", {}) is None
+    gf.after_tool("validate", {}, "FAILED: 校验未通过，先按下面逐条修好")
+    check("loop411.stale_reset_by_failed_validate",
+          gf.stale_calls == 0 and gf.readonly_streak == 0 and gf.aborted is False,
+          (gf.stale_calls, gf.readonly_streak))
+
+    # ④ 正常序列（写→读→写→compile→validate→finish）不触发任何拦截
+    gn = LoopGuard()
+    seq = [("write_file", {"path": "games/xiangqi/game.json", "content": "{}"},
+            "OK 已写入 games/xiangqi/game.json", False),
+           ("read_file", {"path": "games/xiangqi/game.json"}, "{\"v\": 1}", True),
+           ("write_file", {"path": "games/xiangqi/game.json", "content": "{\"v\":2}"},
+            "OK 已写入 games/xiangqi/game.json", False),
+           ("compile_rules", {}, "OK 编译通过", False),
+           ("validate", {}, "OK 校验通过", False),
+           ("finish", {}, "OK 已发布", False)]
+    blocked_any = False
+    for name, a, res, is_ro in seq:
+        if gn.before(name, a) is not None:
+            blocked_any = True
+            continue
+        if is_ro:
+            gn.after(name, a, res)
+        else:
+            gn.after_tool(name, a, res)
+        gn.note_step(all_readonly=is_ro)
+    check("loop411.normal_sequence_no_block",
+          blocked_any is False and gn.aborted is False
+          and gn.repeat_blocked == 0 and gn.hard_blocked == 0 and gn.dup_blocked == 0
+          and gn.blocked_steps == 0 and gn.soft_notices == 0 and gn.stale_calls == 0,
+          gn.snapshot())
+
+    # ⑤ dispatch 失败的写调用不清只读 streak / 不 epoch++；成功写与检查类才推进
+    ar = rt.AgentRuntime()
+
+    async def fake_mix_dispatch(ctx, name, args):
+        if name == "patch_rules":
+            return "ERROR: path 不能为空。必须提供点分路径"
+        if name == "validate":
+            return "FAILED: 校验未通过，先按下面逐条修好"
+        if name == "write_file":
+            return "OK 已写入 games/xiangqi/game.json"
+        return "FILE-BODY"
+
+    orig_disp = rt.dispatch
+    rt.dispatch = fake_mix_dispatch
+    try:
+        async def _pump():
+            for i in range(10):
+                await ar._guarded_dispatch(None, "read_file", {"path": f"p{i}.json"})
+            st_after_reads, ep_after_reads = (ar._loop_guard.readonly_streak,
+                                              ar._loop_guard.epoch)
+            # 失败的写调用：不清零只读 streak、不 epoch++
+            await ar._guarded_dispatch(None, "patch_rules", {"path": ""})
+            st_after_fail, ep_after_fail = (ar._loop_guard.readonly_streak,
+                                            ar._loop_guard.epoch)
+            # 成功写：清零 + epoch++
+            await ar._guarded_dispatch(None, "write_file",
+                                       {"path": "games/xiangqi/game.json", "content": "{}"})
+            st_after_ok, ep_after_ok = (ar._loop_guard.readonly_streak,
+                                        ar._loop_guard.epoch)
+            # 再读 2 次 → 失败的 validate（检查类）→ 清零只读 streak
+            await ar._guarded_dispatch(None, "read_file", {"path": "q1.json"})
+            await ar._guarded_dispatch(None, "read_file", {"path": "q2.json"})
+            st_before_check = ar._loop_guard.readonly_streak
+            await ar._guarded_dispatch(None, "validate", {})
+            st_after_check = ar._loop_guard.readonly_streak
+            return (st_after_reads, ep_after_reads, st_after_fail, ep_after_fail,
+                    st_after_ok, ep_after_ok, st_before_check, st_after_check)
+
+        _pumped = asyncio.run(_pump())
+    finally:
+        rt.dispatch = orig_disp
+    (s_reads, e_reads, s_fail, e_fail, s_ok, e_ok, s_pre_chk, s_post_chk) = _pumped
+    check("loop411.failed_write_does_not_reset_streak",
+          s_reads == 10 and s_fail == 10 and e_fail == e_reads,
+          (s_reads, s_fail, e_reads, e_fail))
+    check("loop411.success_write_progresses",
+          s_ok == 0 and e_ok == e_reads + 1, (s_ok, s_reads, e_ok, e_reads))
+    check("loop411.failed_check_resets_readonly_streak",
+          s_pre_chk == 2 and s_post_chk == 0, (s_pre_chk, s_post_chk))
+
+    # 运行时链路：同一调用同错 3 次后第 4 次不再 dispatch
+    ar2 = rt.AgentRuntime()
+    seen = {"patch_rules": 0}
+
+    async def fake_rep_dispatch(ctx, name, args):
+        seen[name] = seen.get(name, 0) + 1
+        if name == "patch_rules":
+            return "ERROR: path 不能为空。必须提供点分路径"
+        return "ok"
+
+    rt.dispatch = fake_rep_dispatch
+    try:
+        async def _pump2():
+            outs = []
+            for _ in range(4):
+                outs.append(await ar2._guarded_dispatch(
+                    None, "patch_rules", {"path": "", "value": 1}))
+            return outs
+
+        outs = asyncio.run(_pump2())
+    finally:
+        rt.dispatch = orig_disp
+    j_last = json.loads(outs[-1])
+    check("loop411.runtime_repeat_short_circuit",
+          seen["patch_rules"] == 3 and j_last.get("blocked") is True
+          and j_last.get("loop_guard") is True
+          and "同一调用已连续 3 次返回相同错误" in str(j_last.get("error"))
+          and ar2._loop_guard.repeat_blocked == 1
+          and ar2._loop_guard.aborted is False,
+          (seen, j_last, ar2._loop_guard.repeat_blocked))
+    ar2._note_tool("patch_rules", {"path": "", "value": 1}, outs[-1])
+    check("loop411.runtime_repeat_blocked_logged_false",
+          ar2.tool_log[-1]["ok"] is False, ar2.tool_log[-1])
+
+    # ⑥ 主循环级（fake_chat 驱动 _run）：
+    #   a) C2 型：patch_rules 空 path 每次 ERROR → 3 次失败 + 4 步短路 → 截停不发布
+    #   b) C2b 型：edit_file / read_file 交替成功但一直不 validate → 56 次调用截停
+    tmp = Path(tempfile.mkdtemp(prefix="loop-v411-"))
+    (tmp / "games/xiangqi").mkdir(parents=True)
+    (tmp / "games/xiangqi/game.json").write_text('{"v": 1}', encoding="utf-8")
+    b = Build("loop-v411-test", tmp)
+    b.base_hashes = _hash_tree(tmp)
+
+    class _FakeSession:
+        build_dir = tmp
+        game_id = "xiangqi"
+        state = {"pieces": []}
+
+        @staticmethod
+        def meta():
+            return {"name": "无限制象棋", "width": 9, "height": 10,
+                    "interaction": "move", "games": [{"id": "xiangqi"}]}
+
+    def _run_job(script_fn, dispatch_fn):
+        counters = {"publish": 0, "validate": 0, "dispatch": 0}
+        hints = {"stale": 0}
+        orig = (rt.create_build, rt.AgentRuntime._chat, rt.run_validation,
+                rt.AgentRuntime._publish, rt.dispatch)
+        step_no = {"i": 0}
+
+        async def fake_chat(self, messages, who, first=False):
+            hints["stale"] = sum(
+                1 for m in messages if m.get("role") == "user"
+                and str(m.get("content") or "").startswith(
+                    "距上次 compile_rules/validate"))
+            i = step_no["i"]
+            step_no["i"] += 1
+            return script_fn(i)
+
+        async def fake_validate(*a, **k):
+            counters["validate"] += 1
+            return {"ok": True, "errors": [], "warnings": [], "stats": {}, "ms": 0}
+
+        async def fake_pub(self, session, summary):
+            counters["publish"] += 1
+
+        async def counting_dispatch(ctx, name, args):
+            counters["dispatch"] += 1
+            return await dispatch_fn(ctx, name, args)
+
+        rt.create_build = lambda base: b
+        rt.AgentRuntime._chat = fake_chat
+        rt.run_validation = fake_validate
+        rt.AgentRuntime._publish = fake_pub
+        rt.dispatch = counting_dispatch
+        ar_j = rt.AgentRuntime()
+        ar_j.started_at = time.time()
+        ar_j.deadline = time.time() + 100
+        try:
+            asyncio.run(ar_j._run("测试指令", _FakeSession()))
+        finally:
+            (rt.create_build, rt.AgentRuntime._chat, rt.run_validation,
+             rt.AgentRuntime._publish, rt.dispatch) = orig
+        return ar_j, counters, hints
+
+    def script_patch_fail(i):
+        return {"content": "", "tool_calls": [
+            {"id": f"p{i}",
+             "function": {"name": "patch_rules",
+                          "arguments": json.dumps({"path": "", "value": 1})}}]}
+
+    async def disp_patch_fail(ctx, name, args):
+        if name == "patch_rules":
+            return "ERROR: path 不能为空。必须提供点分路径（首段为语义分区）……"
+        return "ok"
+
+    ar_rep, cnt_rep, _ = _run_job(script_patch_fail, disp_patch_fail)
+    lg_rep = ar_rep._loop_guard
+    err_rep = ar_rep.error or ""
+    check("loop411.repeat_fail_main_loop_aborts",
+          ar_rep.state == "error" and lg_rep.aborted is True
+          and lg_rep.repeat_blocked >= rt.LOOP_ABORT_AFTER_BLOCKS
+          and ar_rep.steps == rt.LOOP_FAIL_REPEAT + rt.LOOP_ABORT_AFTER_BLOCKS
+          and cnt_rep["dispatch"] == rt.LOOP_FAIL_REPEAT,
+          (ar_rep.state, ar_rep.steps, lg_rep.repeat_blocked, cnt_rep))
+    check("loop411.repeat_fail_main_loop_error_text",
+          "重复失败调用循环，已自动截停" in err_rep
+          and "本轮改动未发布，当前版本保持不变" in err_rep, err_rep)
+    check("loop411.repeat_fail_main_loop_not_published",
+          cnt_rep["publish"] == 0 and cnt_rep["validate"] == 0, cnt_rep)
+
+    def script_alt(i):
+        if i % 2 == 0:
+            return {"content": "", "tool_calls": [
+                {"id": f"e{i}",
+                 "function": {"name": "edit_file", "arguments": json.dumps(
+                     {"path": "games/xiangqi/game.json",
+                      "old_string": "v", "new_string": "1"})}}]}
+        return {"content": "", "tool_calls": [
+            {"id": f"r{i}",
+             "function": {"name": "read_file", "arguments": json.dumps(
+                 {"path": f"games/xiangqi/g{i}.json"})}}]}
+
+    async def disp_alt(ctx, name, args):
+        if name == "edit_file":
+            return "OK 已修改 games/xiangqi/game.json"
+        return "FILE-BODY"
+
+    ar_st, cnt_st, hints_st = _run_job(script_alt, disp_alt)
+    lg_st = ar_st._loop_guard
+    err_st = ar_st.error or ""
+    check("loop411.stale_main_loop_aborts",
+          ar_st.state == "error" and lg_st.stale_aborted is True
+          and lg_st.aborted is True
+          and lg_st.stale_calls == rt.LOOP_STALE_ABORT
+          and ar_st.steps == rt.LOOP_STALE_ABORT,
+          (ar_st.state, ar_st.steps, lg_st.stale_calls, lg_st.aborted))
+    check("loop411.stale_main_loop_error_text",
+          "长时间未重新校验（连续 56 次工具调用无 compile/validate）" in err_st
+          and "疑似空转循环，已截停" in err_st
+          and "本轮改动未发布，当前版本保持不变" in err_st, err_st)
+    check("loop411.stale_main_loop_notice_once",
+          hints_st["stale"] == 1, hints_st)
+    check("loop411.stale_main_loop_not_published",
+          cnt_st["publish"] == 0 and cnt_st["validate"] == 0, cnt_st)
+
+    # ⑦ 留痕与文案
+    ar3 = rt.AgentRuntime()
+    ar3._note_tool("patch_rules", {"path": "defs.x", "value": {"a": 1}},
+                   "OK 已定点 patch games/xiangqi/game.json 的 defs.x")
+    a_pr = ar3.tool_log[-1]["a"]
+    check("loop411.trace_patch_rules_path_value",
+          "patch_rules path=defs.x" in a_pr and "value=" in a_pr
+          and len(a_pr) <= rt.AgentRuntime.TOOL_ARG_MAX, a_pr)
+    ar3._note_tool("patch_rules", {"path": "", "value": 1},
+                   "ERROR: path 不能为空。必须提供点分路径")
+    check("loop411.trace_patch_rules_empty_path_still_logged",
+          "patch_rules path=" in ar3.tool_log[-1]["a"] and ar3.tool_log[-1]["ok"] is False,
+          ar3.tool_log[-1])
+    ar3._note_tool("edit_file", {"path": "games/xiangqi/game.json",
+                                 "old_string": "a", "new_string": "b"}, "OK 已修改")
+    check("loop411.trace_edit_file_path",
+          "path=games/xiangqi/game.json" in ar3.tool_log[-1]["a"], ar3.tool_log[-1])
+    ar3._note_tool("write_file", {"path": "games/xiangqi/game.json", "content": "{}"},
+                   "OK 已写入")
+    check("loop411.trace_write_file_path",
+          "path=games/xiangqi/game.json" in ar3.tool_log[-1]["a"], ar3.tool_log[-1])
+    # patch_rules 空 path 新文案（真实 dispatch）
+    import agent.tools as tools_mod
+    from agent.tools import ToolContext
+    pdir = Path(tempfile.mkdtemp(prefix="patch-copy-"))
+    (pdir / "games/xiangqi").mkdir(parents=True)
+    (pdir / "games/xiangqi/game.json").write_text(
+        (ROOT / "games/xiangqi/game.json").read_text(encoding="utf-8"), encoding="utf-8")
+    pctx = ToolContext(Build("patch-copy-test", pdir), "xiangqi")
+    pr = asyncio.run(tools_mod.dispatch(pctx, "patch_rules", {"path": "", "value": 1}))
+    check("loop411.patch_rules_empty_path_copy",
+          pr.startswith("ERROR: path 不能为空")
+          and "必须提供点分路径（首段为语义分区）" in pr
+          and 'path="goal.win"' in pr and "get_rules_section" in pr
+          and "write_file" in pr and "不要重复发送空 path" in pr,
+          pr[:240])
+    # selftest「开局无合法动作」末尾恢复建议
+    import selftest as sft
+
+    class _DeadEng:
+        sides = ["red", "black"]
+        interaction = "place"
+        rules = type("R", (), {"pieces": {}, "turn": {}})()
+
+        def legal_actions(self, state, side=None, piece_id=None):
+            return []
+
+        def candidate_actions(self, state, side=None, piece_id=None):
+            return []
+
+    dead_st = {"current_turn": "red", "pieces": [],
+               "turn_steps": {"side": "red", "allowed": 1, "used": 0}}
+    derrs = sft.opening_no_action_errors(_DeadEng(), dead_st)
+    check("loop411.selftest_opening_recovery_advice",
+          bool(derrs) and "开局没有任何合法动作" in derrs[0]
+          and "修改建议：按上面排查顺序修" in derrs[0]
+          and "write_file" in derrs[0] and "整体重写 game.json" in derrs[0],
+          (derrs[:1] or [""])[0][-160:])
+    # 快照新字段 + 旧字段兼容
+    snap = LoopGuard().snapshot()
+    need_old = {"readonly_streak", "readonly_max_streak", "readonly_total",
+                "dup_blocked", "hard_blocked", "soft_notices", "blocked_steps",
+                "aborted", "abort_reason", "no_tool_streak", "epoch"}
+    check("loop411.snapshot_new_fields",
+          need_old <= set(snap)
+          and {"repeat_blocked", "stale_calls", "stale_aborted"} <= set(snap),
+          sorted(snap))
+    ar4 = rt.AgentRuntime()
+    ar4.job_id = "1700000000300"
+    ar4.state = "error"
+    lg4 = LoopGuard()
+    for _ in range(3):
+        lg4.before("patch_rules", {"path": "", "value": 1})
+        lg4.after_tool("patch_rules", {"path": "", "value": 1}, "ERROR: x")
+    lg4.before("patch_rules", {"path": "", "value": 1})
+    ar4._loop_guard = lg4
+    ar4.persist()
+    d4 = rt.AgentRuntime.restore("1700000000300") or {}
+    lg4_d = d4.get("loop_guard") or {}
+    rj4 = (d4.get("recent_jobs") or [{}])[0].get("loop_guard") or {}
+    check("loop411.persisted_new_fields",
+          lg4_d.get("repeat_blocked") == 1 and lg4_d.get("stale_calls") == 3
+          and lg4_d.get("stale_aborted") is False
+          and rj4.get("repeat_blocked") == 1 and "stale_calls" in rj4
+          and "epoch" not in rj4,
+          (lg4_d, rj4))
+
+
+def t_hot_publish_shape():
+    """ENG-P0-032（V4.1.1）：hot_publish 换棋种形态 reset / 同形态热并入保留活局。
+
+    覆盖：
+      · 同 shape 发布 → 不 reset，活局棋谱/棋子保留；
+      · 同 shape 空局兜底：move_history 空且 current_turn 与先手不一致 → 校正；
+      · shape 改变（15×15 五子棋 → 8×8 黑白棋）→ session.reset() 新开局、
+        current_turn == first_side、move_history 空、merged["reset"]=True、emit info；
+      · 不改上下文笔记；
+      · _shape_change_diff 覆盖 棋盘/交互/可行动方/棋子类型/先手 五类差异与不误报。
+    """
+    import shutil
+    import agent.runtime as rt
+    from agent import context_notes as cn
+    from core.state import GameSession
+    from v4_fixtures import gomoku_game, othello_game
+
+    def install(bid, game):
+        bdir = RT / "builds" / bid
+        dst = bdir / "games" / "xiangqi"
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(ROOT / "games/xiangqi", dst,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        (dst / "game.json").write_text(json.dumps(game, ensure_ascii=False, indent=2),
+                                       encoding="utf-8")
+        (dst / "manifest.json").write_text(json.dumps({
+            "id": "xiangqi", "name": game.get("meta", {}).get("name") or "夹具棋",
+            "interaction": "place" if any(
+                p.get("place") for p in (game.get("pieces") or {}).values()) else "move",
+            "config_files": [], "schema": "v4", "rules_file": "game.json",
+            "compiler": "core/lang", "engine_api": "Engine", "version": "4.0.0",
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        paths.write_active({"build": bid, "game": "xiangqi", "ts": 0})
+        return bdir
+
+    orig_active = (paths.ACTIVE_POINTER.read_text(encoding="utf-8")
+                   if paths.ACTIVE_POINTER.exists() else "")
+    try:
+        # ① 起点：五子棋 15×15（place，first=red，空 setup）
+        install("hp-shape-a", gomoku_game(15))
+        sess = GameSession()
+        sess.reset()
+        shape_a = rt._session_shape(sess)
+        check("hotpub.shape_a_fields",
+              shape_a.get("width") == 15 and shape_a.get("height") == 15
+              and shape_a.get("interaction") == "place"
+              and shape_a.get("sides") == ["red"]
+              and shape_a.get("types") == ["stone"]
+              and shape_a.get("first") == "red", shape_a)
+
+        # ② 同 shape 再发布（只改规则）→ 不 reset，活局（棋谱/棋子）原样保留
+        sess.state["move_history"] = [{"type": "place", "to": [0, 0], "side": "red"}]
+        sess._write_state(sess.state)
+        sess.state_rev += 1
+        install("hp-shape-a2", gomoku_game(15))
+        ev = []
+        merged = rt.hot_publish(sess, rules_changed=True, layout_changed=False,
+                                emit=lambda *a: ev.append(a))
+        check("hotpub.same_shape_no_reset",
+              merged.get("reset") is False and merged.get("shape_changed") in (None, [])
+              and len(sess.state.get("move_history") or []) == 1
+              and sess.state.get("current_turn") == "red", merged)
+        check("hotpub.same_shape_emits_hot_merge",
+              any("已热并入当前对局" in str(e[1]) for e in ev), ev)
+
+        # ③ 同 shape 空局兜底：move_history 为空且 current_turn 与先手不一致 → 校正回先手
+        sess.state["move_history"] = []
+        sess.state["current_turn"] = "black"
+        sess._write_state(sess.state)
+        sess.state_rev += 1
+        install("hp-shape-a3", gomoku_game(15))
+        ev2 = []
+        merged2 = rt.hot_publish(sess, rules_changed=False, layout_changed=False,
+                                 emit=lambda *a: ev2.append(a))
+        check("hotpub.same_shape_empty_turn_fixed",
+              merged2.get("reset") is False
+              and sess.state.get("current_turn") == "red"
+              and any("已校正 current_turn" in str(e[1]) for e in ev2),
+              (merged2.get("reset"), sess.state.get("current_turn"), ev2))
+
+        # ④ 换棋种形态（15×15 五子棋 → 8×8 黑白棋）→ session.reset() 切新开局，不清笔记
+        cn.save_note("xiangqi", "上一轮笔记：保留我")
+        install("hp-shape-b", othello_game())
+        ev3 = []
+        merged3 = rt.hot_publish(sess, rules_changed=True, layout_changed=True,
+                                 emit=lambda *a: ev3.append(a))
+        shape_b = rt._session_shape(sess)
+        new_state = sess.engine.new_state()
+        check("hotpub.shape_change_resets",
+              merged3.get("reset") is True and bool(merged3.get("shape_changed"))
+              and shape_b.get("width") == 8 and shape_b.get("height") == 8
+              and shape_b.get("types") == ["disc"]
+              and len(sess.state.get("pieces") or []) == len(new_state.get("pieces") or []) == 4
+              and sess.state.get("current_turn") == new_state.get("current_turn") == "red"
+              and not (sess.state.get("move_history") or [])
+              and sess.state.get("board") == new_state.get("board"),
+              (merged3, shape_b, len(sess.state.get("pieces") or [])))
+        check("hotpub.shape_change_emit_info",
+              any(e[0] == "info" and "棋种结构已改变" in str(e[1])
+                  and "已切换为新棋种开局" in str(e[1]) for e in ev3), ev3)
+        check("hotpub.shape_change_keeps_notes",
+              cn.load_note("xiangqi") == "上一轮笔记：保留我", cn.load_note("xiangqi"))
+
+        # ⑤ _shape_change_diff 覆盖五类差异 + 信息不全不重置
+        sa = {"width": 7, "height": 7, "interaction": "place", "sides": ["black"],
+              "types": ["stone"], "first": "black"}
+        sb = {"width": 7, "height": 7, "interaction": "place", "sides": ["red"],
+              "types": ["stone"], "first": "red"}
+        d = rt._shape_change_diff(sa, sb)
+        check("hotpub.shape_diff_first_and_sides",
+              any("先手" in x for x in d) and any("可行动方" in x for x in d)
+              and any("交互" in x for x in rt._shape_change_diff(
+                  sa, dict(sb, interaction="move")))
+              and any("棋盘" in x for x in rt._shape_change_diff(
+                  sa, dict(sb, width=9)))
+              and any("棋子类型" in x for x in rt._shape_change_diff(
+                  sa, dict(sb, types=["disc"])))
+              and rt._shape_change_diff(sa, dict(sb, sides=["black"], first="black")) == []
+              and rt._shape_change_diff({}, sb) == []
+              and rt._shape_change_diff(sa, {"width": 0}) == [], d)
+    finally:
+        try:
+            if orig_active:
+                paths.ACTIVE_POINTER.write_text(orig_active, encoding="utf-8")
+        except Exception:
+            pass
+
+
 def main() -> int:
     for fn in (t_storage, t_render_and_inject, t_writer_task, t_schedule,
                t_lifecycle_restart, t_lifecycle_rollback, t_noop_finish,
                t_budget_exhausted_no_publish, t_budget_and_tool_log,
                t_eval_rule_tool_path, t_eval_rule_guardrail,
-               t_gc_protects_baseline, t_loop_guard, t_loop_guard_main_loop):
+               t_gc_protects_baseline, t_loop_guard, t_loop_guard_main_loop,
+               t_loop_guard_v411, t_hot_publish_shape):
         try:
             fn()
         except Exception as e:

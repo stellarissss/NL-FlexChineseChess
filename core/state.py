@@ -268,6 +268,8 @@ class GameSession:
             self.last_save = now
 
     def reset(self):
+        """重开当前棋种（new_state() 落盘）。人工 /api/restart 与回滚用；发布路径的
+        「换棋种形态」兼容重置由 agent.runtime.hot_publish 调用本方法（不清笔记）。"""
         with _STATE_LOCK:
             self.state = self.engine.new_state() if self.engine else {}
             self.sync_piece_labels(self.state)
@@ -444,7 +446,11 @@ class GameSession:
                     "type_changed": len(type_changes),
                     "noop": False, "reason": ""}
 
-    # ── 发布热并入（2026-11-07 架构决策：任何改动都不重开对局）──
+    # ── 发布热并入（2026-11-07 架构决策：同棋种改动不重开对局）──
+    # ENG-P0-032（V4.1.1）：例外 —— 若发布实际换了棋种形态（棋盘宽高 / interaction /
+    # 开局可行动方 / 棋子类型集合 / 先手任一变化），由 agent.runtime.hot_publish 在
+    # 调用本方法前判定形状并直接 session.reset()（保留上下文笔记）；本方法与
+    # _hot_merge_config 只处理「同形态」热并入，不改对局数据。
     @staticmethod
     def _merge_decl_list(cur_list: list, new_list: list) -> list:
         """机制声明列表按 side 合并：以新声明为准，但保留当前回合的剩余步数。
@@ -473,10 +479,11 @@ class GameSession:
         return out
 
     def hot_merge(self, *, layout_changed: bool, rules_changed: bool) -> Dict[str, Any]:
-        """发布统一热并入入口：任何改动都不重开对局。
+        """发布统一热并入入口（同棋种形态下任何改动都不重开对局）。
 
-        重开对局只允许两条途径：某方胜利、玩家手动（/api/restart、
-        /api/reset_configs、/api/rpg/reset_battle）。Agent 发布一律走这里。
+        重开对局原则上只允许两条途径：某方胜利、玩家手动（/api/restart、
+        /api/reset_configs、/api/rpg/reset_battle）。Agent 发布同形态改动走这里；
+        换棋种形态由 agent.runtime.hot_publish 先判形状后 session.reset()。
 
         - layout_changed：initial/board_state.json 变了才调 adopt_initial_layout()
           做摆子热并入（按作弊语义更新存活棋子位置）。**绝不能**在其它改动下

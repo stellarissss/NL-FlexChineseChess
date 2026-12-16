@@ -938,7 +938,11 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         ctx.guard_write(rel)   # WRITE_DENIED 边界不变；这里守的是"不写平台代码"
         dot_path = (args.get("path") or "").strip()
         if not dot_path:
-            return "ERROR: path 不能为空"
+            return ("ERROR: path 不能为空。必须提供点分路径（首段为语义分区），"
+                    '例：path="goal.win"、"defs.<名>.body"、"pieces.<类型>.place_targets"；'
+                    "若不确定路径先 get_rules_section 查看，或直接 write_file 重写整份 "
+                    f"games/{ctx.game_id}/game.json。"
+                    "不要重复发送空 path 调用（会被护栏短路）。")
         first = dot_path.split(".", 1)[0]
         if first not in RULE_SECTIONS and first != "_schema":
             return (f"ERROR: path 首段必须是语义分区（{'|'.join(RULE_SECTIONS)}|_schema），"
