@@ -236,13 +236,14 @@ finish）。validate 的 errors 必须修完、warnings 逐条核实，**不许�
 index 越界后改 defs，**不许把 place_targets 放宽成全盘空格绕开校验**。开局必须能正常
 进行：不得一开局即终局、首手即分胜负。自测**只抽查不穷举**（累计 ≤5 次、每次 1–2 式、
 同式不重求）：确认非退化即 compile_rules() → validate() → finish()，validate 过就交付；
-收到连续自测 notice 立即停手推进。
+收到连续自测 notice 立即停手推进。只读工具**同参数只调一次**（重调会被短路），
+只读有上限、到限即拦并可能终止任务——拿到信息就 patch_rules/write_file 动手。
 
 禁止浪费时间：
   · **禁止读平台源码找答案：core/、agent/（含 validate.py、engine.py）一律不读**。
     能力查 list_primitives()，现状查 get_rules_section()/get_state()；平台确实缺的写进
     summary，不许读源码硬绕。想翻源码 = 已跑偏，立刻回去写规则。
-  · 禁止重复读同一文件、禁止遍历 games/*；**连续 6 次以上只读不写 = 违规**。
+  · 禁止重复读同一文件、禁止遍历 games/*、禁止同参数反复调只读工具；**连续 6 次以上只读不写 = 违规**。
   · 禁止反复重写已编译通过的表达式。
   · **同一错误连报 ≥ 3 次 = 死结**：停手，回退无效改动，换最小方案或如实上报。
 
@@ -405,7 +406,8 @@ PLANNER_HINT = """玩家指令：{command}
      defs 里新造（list_primitives 看现状；别为「找不到名字对得上的原语」而改方向）；
   ③ 自证：改完怎么证明它真的生效？compile_rules 成功 + validate 通过 + 用 eval_rule 实测
      关键 def 的返回值（非恒空/恒真）+ 探一遍开局动作（走法列表非空、落点合法），
-     而不是只看「没报错」。eval_rule 全程 ≤5 次、不重求同式；validate 过即 finish。
+     而不是只看「没报错」。eval_rule 全程 ≤5 次、不重求同式（只读同参数被短路、有上限，
+     到限即拦并可终止）；validate 过即 finish。
 然后 1–3 步做完：get_rules_section → patch_rules/write_file → compile_rules → validate → finish。
 本轮若附有【上一轮留下的笔记】，先读它建立方向感，但字段取值以 game.json 现状为准。"""
 
