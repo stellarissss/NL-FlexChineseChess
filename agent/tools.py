@@ -303,15 +303,15 @@ TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "eval_rule",
-            "description": "在一个局面上编译并求值任意表达式（只读、不改文件、不发布），用来核对 defs/谓词/判胜条件的真实返回值，别靠猜。典型用法：查 def 返回值 {\"expr\": {\"<def名>\": {\"s\": \"red\"}}}；查数量 {\"expr\": {\"len\": {\"<def名>\": {\"s\": \"red\"}}}}；查谓词真假 {\"expr\": {\"<def名>\": {\"pos\": [2, 2], \"s\": \"red\"}}}；模拟动作后求值 {\"expr\": {\"simulate\": [...]}}。scope=opening（默认，开局）或 live（当前活局）；bindings 可覆盖作用域变量（如 s/side/pos/dir）。返回 {ok, value} 或 {ok:false, error, hint}。",
+            "description": "在一个局面上编译并求值任意表达式（只读、不改文件、不发布），用来核对 defs/谓词/判胜条件的真实返回值，别靠猜。典型用法：查 def 返回值 {\"expr\": {\"<def名>\": {\"s\": \"red\"}}}；查数量 {\"expr\": {\"len\": {\"<def名>\": {\"s\": \"red\"}}}}；查谓词真假 {\"expr\": {\"<def名>\": {\"pos\": [2, 2], \"s\": \"red\"}}}；模拟动作后求值 {\"expr\": {\"simulate\": [...]}}。scope=opening（默认，开局）或 live（当前活局）；bindings 可覆盖作用域变量（如 s/side/pos/dir）。**真走一步看结算**：apply_action 传一个动作（legal_actions 返回的形状，如 {\"type\":\"move\",\"piece_id\":\"r1\",\"to\":[2,1],\"side\":\"red\"}）或动作数组，在副本局面上用引擎真实 apply_action 依次执行（吃子/effects/换手/胜负结算，绝不改活局）；给了 apply_action 可省略 expr（只返回结算信息），也可同时给 expr 在结算后的局面上求值。返回 {ok, value}（带 apply_action 时另加 applied/status/current_turn/alive）或 {ok:false, error, hint}。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "expr": {"description": "要编译求值的表达式 JSON（与 game.json 里写的表达式同语法），如 {\"len\": {\"var\": \"pieces\"}} 或 {\"rev.legal_positions\": {\"s\": \"red\"}}"},
+                    "expr": {"description": "要编译求值的表达式 JSON（与 game.json 里写的表达式同语法），如 {\"len\": {\"var\": \"pieces\"}} 或 {\"rev.legal_positions\": {\"s\": \"red\"}}。给了 apply_action 时可省略"},
                     "bindings": {"type": "object", "description": "可选。覆盖/补充根作用域变量（dict），如 {\"s\": \"red\"}、{\"pos\": [2, 2], \"dir\": [1, 0]}、{\"side\": \"black\"}"},
                     "scope": {"type": "string", "enum": ["opening", "live"], "description": "opening=开局局面（默认）；live=当前活局"},
+                    "apply_action": {"description": "可选。真走一步/多步看结算：一个动作对象（legal_actions 返回的形状，如 {\"type\":\"move\",\"piece_id\":\"r1\",\"to\":[2,1],\"side\":\"red\"}）或动作数组（按顺序依次执行）。在副本局面上用引擎真实 apply_action 结算（含回合切换、effects、胜负判定），绝不改活局；某步非法/局面已结束返回 {ok:false}。给了它可省略 expr（只返回 status/current_turn/alive）；给了 expr 则在结算后的局面上求值"},
                 },
-                "required": ["expr"],
             },
         },
     },
@@ -1316,21 +1316,30 @@ def _eval_rule(ctx: "ToolContext", args: Dict[str, Any]) -> str:
     """在开局（scope=opening，默认）或活局（scope=live）局面上编译并求值一段表达式。
 
     参数：
-      expr     任意 JSON 表达式（与 game.json 里 defs/规则同语法）
-      bindings 可选 dict：覆盖/补充根作用域变量（side/actor/pos/dir/s…）
-      scope    opening | live
+      expr         任意 JSON 表达式（与 game.json 里 defs/规则同语法）
+      bindings     可选 dict：覆盖/补充根作用域变量（side/actor/pos/dir/s…）
+      scope        opening | live
+      apply_action 可选（ENG-P0-034 V4.1.2）：一个动作对象（legal_actions 的形状）或
+                   动作数组，在**副本**局面上用引擎真实 apply_action 依次执行（吃子 /
+                   effects / 换手 / 胜负结算）；给了它可省略 expr（只返回结算），也可同时
+                   给 expr 在结算后的局面上求值。绝不改活局。
     返回：
-      成功 {"ok": true, "scope": …, "side": …, "value": …}
+      成功 {"ok": true, "scope": …, "side": …, "value": …}；带 apply_action 时另加
+           "applied" / "status" / "current_turn" / "alive"
       失败 {"ok": false, "error": "<文本>", "hint": "<怎么修>"}
     只读：不写文件、不改 ctx 门禁态（writes/compile 状态都不动）、不发布、不写笔记。
     """
+    import copy as _copy
     import threading
 
-    if "expr" not in args:
+    has_apply = args.get("apply_action") is not None
+    has_expr_key = "expr" in args
+    if not has_expr_key and not has_apply:
         return _eval_rule_json({
             "ok": False, "error": "缺少 expr（要编译求值的表达式 JSON）",
             "hint": '例如 {"expr": {"len": {"var": "pieces"}}} 或 '
-                    '{"expr": {"<你的 def 名>": {"s": "red"}}}',
+                    '{"expr": {"<你的 def 名>": {"s": "red"}}}；'
+                    '要真走一步看结算用 {"apply_action": <动作>}（可省 expr）',
         })
     expr = args.get("expr")
     bind = args.get("bindings")
@@ -1397,6 +1406,118 @@ def _eval_rule(ctx: "ToolContext", args: Dict[str, Any]) -> str:
                 "hint": "先修好 setup / turn，让开局能构造出来",
             })
 
+    # ── ENG-P0-034（V4.1.2）：apply_action 在副本局面上「真走一步/多步」─────────
+    # 只读承诺不变：先 deepcopy 再 apply —— 引擎的 apply_action 会就地改 state
+    # （吃子 / effects / 换手 / 胜负结算），绝不能碰活局（session.state / board_state.json）
+    # 也不能碰 opening 的 new_state() 结果（只读工具不得留下副作用）。
+    applied = 0
+    n_actions = 0
+    stopped_early = False
+    actions_in: List[Dict[str, Any]] = []
+    if has_apply:
+        raw_apply = args.get("apply_action")
+        if isinstance(raw_apply, dict):
+            actions_in = [raw_apply]
+        elif isinstance(raw_apply, list):
+            actions_in = list(raw_apply)
+        else:
+            return _eval_rule_json({
+                "ok": False,
+                "error": "apply_action 必须是动作对象或动作数组"
+                         "（动作形状 = legal_actions 返回的元素）",
+                "hint": '例如 {"apply_action": {"type": "move", "piece_id": "r1", '
+                        '"to": [2, 1], "side": "red"}} 或 '
+                        '{"apply_action": [动作1, 动作2]}',
+            })
+        if not actions_in:
+            return _eval_rule_json({
+                "ok": False, "error": "apply_action 不能是空数组",
+                "hint": "传至少一个动作；只想求值表达式就别给 apply_action",
+            })
+        if any(not isinstance(x, dict) for x in actions_in):
+            return _eval_rule_json({
+                "ok": False,
+                "error": "apply_action 数组里每个元素都必须是动作对象（dict）",
+                "hint": "动作形状照抄 legal_actions 返回的元素（type/piece_id/to/side）",
+            })
+        n_actions = len(actions_in)
+        st = _copy.deepcopy(st)          # 副本：活局 / 开局 state 原样不动
+        for idx, act in enumerate(actions_in):
+            gs_now = st.get("game_status") if isinstance(st, dict) else None
+            if isinstance(gs_now, dict) and gs_now.get("state") == "ended":
+                if idx == 0:
+                    return _eval_rule_json({
+                        "ok": False,
+                        "error": "动作非法/游戏已结束: 当前局面 game_status.state=ended，"
+                                 "不能再执行动作（winner=%r, win_condition=%r）"
+                                 % (gs_now.get("winner"), gs_now.get("win_condition")),
+                        "hint": '要换到新开局用 scope="opening"；要看当前局面先去掉 apply_action '
+                                "只求值表达式；要回到开局请 undo / restart",
+                        "applied": applied,
+                    })
+                stopped_early = True
+                break
+            a = dict(act)
+            try:
+                eng.apply_action(st, a)
+            except Exception as e:
+                return _eval_rule_json({
+                    "ok": False,
+                    "error": "动作非法/游戏已结束: 第 %d 步 %s → %s: %s" % (
+                        idx + 1,
+                        json.dumps(a, ensure_ascii=False, default=str)[:160],
+                        type(e).__name__, e),
+                    "hint": "先 eval_rule 查 legal_actions(side) 取合法动作再试"
+                            "（动作形状照抄返回的数组元素）；每步的 side 必须等于当前回合方，"
+                            "且不能给已结束的局面传动作",
+                    "step": idx + 1,
+                    "action": a,
+                    "applied": applied,
+                })
+            applied += 1
+
+    # 是否还要对表达式求值：给了 apply_action 且 expr 省略 / 为 null → 只返回结算信息
+    do_eval = has_expr_key if not has_apply else (has_expr_key and expr is not None)
+
+    # side / actor：在（可能已被 apply_action 推进过的）局面上取；bindings 仍可覆盖
+    side = bind.get("side") if isinstance(bind.get("side"), str) else st.get("current_turn")
+    actor = bind.get("actor") if isinstance(bind.get("actor"), str) else side
+
+    def _apply_payload_fields(out: Dict[str, Any]) -> Dict[str, Any]:
+        """apply_action 成功时附加的结算字段（status / current_turn / alive）。"""
+        cur_status = st.get("game_status") if isinstance(st, dict) else None
+        alive: Dict[str, int] = {}
+        for p in (st.get("pieces") or []) if isinstance(st, dict) else []:
+            if isinstance(p, dict) and p.get("is_alive", True):
+                sd = p.get("side")
+                alive[sd] = alive.get(sd, 0) + 1
+        out["applied"] = applied
+        out["status"] = cur_status
+        out["current_turn"] = st.get("current_turn") if isinstance(st, dict) else None
+        out["alive"] = alive
+        if stopped_early:
+            out["stopped"] = True
+            out["remaining"] = n_actions - applied
+            out["note"] = "中途 game_status.state=ended，后续动作已停止执行"
+        return out
+
+    if not do_eval:
+        # 只返回结算信息（没给 expr）：不编译不求值，只看走完这一步/多步后的结算
+        payload: Dict[str, Any] = {"ok": True, "scope": scope, "side": side}
+        _apply_payload_fields(payload)
+        text = json.dumps(payload, ensure_ascii=False, default=str)
+        if len(text) > EVAL_RULE_MAX_CHARS:
+            compact = {"ok": True, "scope": scope, "side": side, "truncated": True,
+                       "applied": applied,
+                       "status_state": (st.get("game_status") or {}).get("state")
+                       if isinstance(st.get("game_status"), dict) else st.get("game_status"),
+                       "status_winner": (st.get("game_status") or {}).get("winner")
+                       if isinstance(st.get("game_status"), dict) else None,
+                       "current_turn": st.get("current_turn") if isinstance(st, dict) else None,
+                       "hint": f"结算信息超过 {EVAL_RULE_MAX_CHARS} 字已截断"}
+            text = json.dumps(compact, ensure_ascii=False, default=str)
+        return text
+
     # 编译：走内核同一条 compile_expr（mode=read：禁止状态写、禁止调会写状态的 def）
     from core.lang.expr import ExprCtx, compile_expr
     from core.lang.runtime import BudgetExceeded, LangError
@@ -1422,8 +1543,6 @@ def _eval_rule(ctx: "ToolContext", args: Dict[str, Any]) -> str:
             "error_count": len(errs),
         })
 
-    side = bind.get("side") if isinstance(bind.get("side"), str) else st.get("current_turn")
-    actor = bind.get("actor") if isinstance(bind.get("actor"), str) else side
     box: Dict[str, Any] = {}
 
     def _target():
@@ -1466,7 +1585,10 @@ def _eval_rule(ctx: "ToolContext", args: Dict[str, Any]) -> str:
         vtext = json.dumps(value, ensure_ascii=False, default=str)
     except Exception:
         vtext = repr(value)
-    payload: Dict[str, Any] = {"ok": True, "scope": scope, "side": side, "value": value}
+    payload: Dict[str, Any] = {"ok": True, "scope": scope, "side": side}
+    if has_apply:
+        _apply_payload_fields(payload)
+    payload["value"] = value
     text = json.dumps(payload, ensure_ascii=False, default=str)
     if len(text) > EVAL_RULE_MAX_CHARS:
         payload = {
@@ -1475,7 +1597,11 @@ def _eval_rule(ctx: "ToolContext", args: Dict[str, Any]) -> str:
             "value_preview": vtext[:max(200, EVAL_RULE_MAX_CHARS - 220)] + "…",
             "hint": f"结果超过 {EVAL_RULE_MAX_CHARS} 字已截断；要个数请用 {{\"len\": …}}",
         }
+        if has_apply:
+            _apply_payload_fields(payload)
         text = json.dumps(payload, ensure_ascii=False, default=str)
+        if len(text) > EVAL_RULE_MAX_CHARS:      # 极端：status 本身很长
+            text = text[:EVAL_RULE_MAX_CHARS] + "…"
     return text
 
 

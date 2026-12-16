@@ -271,6 +271,122 @@ def goal_lang_errors(eng, state) -> list:
     return out
 
 
+_ACTION_EVENTS = ("on_move", "on_place", "on_capture")
+_EVENT_ALIASES = {
+    "move": "on_move", "moved": "on_move", "placed": "on_place", "place": "on_place",
+    "capture": "on_capture", "captured": "on_capture",
+    "turn_start": "on_turn_start", "turn_end": "on_turn_end",
+    "skip": "on_turn_skip", "turn_skip": "on_turn_skip",
+    "start": "on_turn_start", "end": "on_turn_end",
+}
+
+
+def _effect_event_name(raw) -> str:
+    """归一化 effects[].on（与 core/lang/compile.py 的 EVENT_ALIASES 口径一致）。"""
+    if not isinstance(raw, str):
+        return ""
+    ev = raw.strip()
+    ev = _EVENT_ALIASES.get(ev, ev)
+    if ev.startswith("effect."):
+        ev = ev[len("effect."):]
+    return _EVENT_ALIASES.get(ev, ev)
+
+
+def _is_action_dest_var(node) -> bool:
+    """node 是否 {"var": "action.to"} / {"var": "dest"}（含带下标路径 action.to.0 等）。"""
+    if not isinstance(node, dict) or len(node) != 1 or "var" not in node:
+        return False
+    v = node.get("var")
+    if not isinstance(v, str):
+        return False
+    v = v.strip()
+    return (v in ("action.to", "dest")
+            or v.startswith("action.to.") or v.startswith("dest."))
+
+
+def _is_piece_at_dest(node) -> bool:
+    """node 是否 {"piece_at": {"var": "action.to"|"dest"}}。"""
+    if not isinstance(node, dict) or len(node) != 1 or "piece_at" not in node:
+        return False
+    return _is_action_dest_var(node.get("piece_at"))
+
+
+def _iter_selfkill_calls(node):
+    """递归找出 {"kill": <piece_at(action.to|dest)>} 节点（包在 if/let/for_each 里也算）。
+
+    只认 kill 的直接参数是 piece_at(action.to|dest)：kill(captured)、
+    kill(piece_at(action.from))、kill(self) 等正常/刻意玩法不会被匹配。
+    """
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "kill" and _is_piece_at_dest(v):
+                yield node
+            yield from _iter_selfkill_calls(v)
+    elif isinstance(node, list):
+        for x in node:
+            yield from _iter_selfkill_calls(x)
+
+
+def effects_selfkill_errors(game) -> list:
+    """硬错误：动作类事件的 effects 里 kill(piece_at(action.to|dest)) 会杀掉刚走完的自己。
+
+    seed（QA-LIVE-010 C3/C3b 斗兽棋入穴判胜不成立）：交付的 game.json 写了
+      {"on":"on_move","when":{"!=":[{"piece_at":{"var":"action.to"}},null]},
+       "do":[{"kill":{"piece_at":{"var":"action.to"}}}]}
+    但 core/lang/engine.py::_do_move 在动作执行时已把目标格敌子置 is_alive=False 并
+    view.rebuild()；随后 _after_move_effects 跑 on_move 时，piece_at(action.to) 返回的
+    就是刚落位的**己方**棋子 → 每走一步自杀一子（进兽穴的那枚也当场死）→ 依赖该子存活
+    的判胜条件永不成立；「吃光/困毙」判定也被污染（吃子本来就不是 effects 在做）。
+
+    判定口径（宁松不误报）：
+      · 只看 on_move / on_place / on_capture 三种动作类事件（回合类事件没有 action 绑定）；
+      · 只认 do/when 里（任意嵌套 if/let/... 内）出现 {"kill": {"piece_at": X}} 且
+        X 是 {"var": "action.to"} / {"var": "dest"}（或带下标路径）的直接形态；
+      · kill(captured) / kill(piece_at(action.from)) / kill(self) 一律不报。
+    """
+    out = []
+    if not isinstance(game, dict):
+        return out
+    effs = game.get("effects")
+    if not isinstance(effs, list):
+        return out
+    for i, raw in enumerate(effs):
+        if not isinstance(raw, dict):
+            continue
+        ev = _effect_event_name(raw.get("on"))
+        if ev not in _ACTION_EVENTS:
+            continue
+        hits = list(_iter_selfkill_calls(raw.get("do"))) + \
+            list(_iter_selfkill_calls(raw.get("when")))
+        if not hits:
+            continue
+        var_used = "dest"
+        try:
+            node = hits[0]
+            v = node["kill"]["piece_at"].get("var")
+            if isinstance(v, str) and v.strip():
+                var_used = v.strip()
+        except Exception:
+            pass
+        out.append(
+            f"effects[{i}]（on={ev}）里有 kill(piece_at({var_used}))：动作类事件在动作"
+            "「执行之后」才触发 —— 引擎已先把目标格上的敌子自动吃掉（_do_move 置 "
+            "is_alive=false 并重建视图；被吃子绑定在 captured / action.captured，"
+            "没吃到子时为 null）。此刻 action.to（与 dest 同义）上就是刚落位的「己方」"
+            "棋子，所以 kill(piece_at(action.to)) 杀掉的是走子自己：实测每走一步少一子"
+            "（持续自毁），依赖这枚棋子存活/位置的判胜条件（例如「某子到达指定区域」"
+            "「某子仍在场」）永远不成立；「吃光/困毙」类判定同样被污染（吃子本来就不是 "
+            "effects 在做）。另注意：动作类事件里 piece_at(action.to) 移动后必不为 null"
+            "（就是走子自己），拿它当「目标格有人」的条件也恒真。"
+            "修法：① 直接删掉这条 kill —— 走子吃子由引擎自带（_do_move 已处理），"
+            "不需要写 effects；② 要引用被吃子请用 captured / action.captured"
+            "（没吃到子为 null）；③ 若确实想做「走一步自毁」的玩法，请用 "
+            "{\"kill\": {\"var\": \"self\"}} 并配明确的 when 条件，"
+            "不要用 kill(piece_at(action.to))。"
+        )
+    return out
+
+
 def place_moves_errors(eng) -> list:
     """硬错误：同一枚（类）棋子既声明 place 又写了非空 moves（ENG-P0-024）。
 
@@ -777,11 +893,20 @@ def main() -> int:
     # ── 开局硬校验（ENG-P0-022）：没有任何合法动作 / 开局即终局 / goal 里的语义错误 ──
     # 四条都跑（不互相短路）：C2 黑白棋草稿里「开局无动作」和「开局即终局」同时成立，
     # 两条都报出来，Agent 才看得见根因（落点表达式 ray pass=false）而不只盯着 goal 改。
+    # ENG-P0-034（V4.1.2）：再加「effects 自走自亡」（读 game.json 原文的 effects）。
     if not errors:
+        game_raw = None
+        try:
+            gp = gdir / "game.json"
+            if gp.exists():
+                game_raw = json.loads(gp.read_text(encoding="utf-8"))
+        except Exception:
+            game_raw = None
         errors.extend(place_moves_errors(eng))
         errors.extend(opening_no_action_errors(eng, state))
         errors.extend(opening_terminal_errors(eng, state))
         errors.extend(goal_lang_errors(eng, state))
+        errors.extend(effects_selfkill_errors(game_raw))
 
     # ── 落点软警告：落子类棋子没写 place_targets（全盘空格都算落点）── 只警告不拦
     if not errors:

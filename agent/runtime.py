@@ -917,10 +917,14 @@ class AgentRuntime:
         """
         a = args if isinstance(args, dict) else {}
         try:
-            atext = json.dumps(
-                {"expr": a.get("expr"), "bindings": a.get("bindings") or {},
-                 "scope": str(a.get("scope") or "opening").strip().lower()},
-                ensure_ascii=False, default=str, sort_keys=True)
+            atext_obj: Dict[str, Any] = {
+                "expr": a.get("expr"), "bindings": a.get("bindings") or {},
+                "scope": str(a.get("scope") or "opening").strip().lower(),
+            }
+            # ENG-P0-034（V4.1.2）：真走一步的 apply_action 也要进留痕（同样截断）
+            if a.get("apply_action") is not None:
+                atext_obj["apply_action"] = a.get("apply_action")
+            atext = json.dumps(atext_obj, ensure_ascii=False, default=str, sort_keys=True)
         except Exception:
             atext = str(a)
         rsum = ""
@@ -934,9 +938,14 @@ class AgentRuntime:
                     rsum = "ok=true duplicate"
                 elif p.get("truncated"):
                     rsum = f"ok=true truncated value_chars={p.get('value_chars')}"
-                else:
+                elif "value" in p:
                     rsum = "ok=true value=" + json.dumps(
                         p.get("value"), ensure_ascii=False, default=str)
+                else:
+                    # 只返回结算信息（apply_action 且没给 expr）
+                    st = p.get("status") if isinstance(p.get("status"), dict) else {}
+                    rsum = (f"ok=true applied={p.get('applied')} status={st.get('state')}"
+                            f"/{st.get('winner')}")
             else:
                 rsum = "ok=false " + str(p.get("error") or "")
         else:

@@ -557,6 +557,43 @@ def t_fast_path_gate():
               for v in (ar3.validations or [])),
           ar3.validations)
 
+    # (4) fast 通道 + effects 自走自亡（ENG-P0-034）→ 硬错误拦下不发布
+    # 真机 C3/C3b 的形态：动作后 kill(piece_at(action.to)) 杀掉刚落位的自己。
+    from v4_fixtures import doubeast_game
+    g_sk = doubeast_game()
+    g_sk["effects"] = [json.loads(json.dumps(_SELFKILL_EFFECT))]
+    root_sk = _mk_selftest_root(g_sk)
+    g_sk2 = json.loads(json.dumps(g_sk))
+    g_sk2["meta"]["version"] = "5.0.1"   # 仅字段值替换（模拟快速通道）
+    b_sk, ctx_sk = _fast_ctx(root_sk, g_sk2, "斗兽棋改版本号（effects 带自走自亡）")
+    fast_ok4 = is_fast_path(ctx_sk)
+    ar4 = rt.AgentRuntime()
+    ar4.build = b_sk
+    ar4.game_id = "xiangqi"
+    ar4.deadline = _t.time() + 100
+    published4 = []
+
+    async def fake_pub4(self, session, summary):
+        published4.append(summary)
+
+    rt.AgentRuntime._publish = fake_pub4
+    try:
+        msg_sk = asyncio.run(ar4._finish(ctx_sk, None))
+    finally:
+        rt.AgentRuntime._publish = orig_pub
+    check("fast_gate.selfkill_is_fast_path", fast_ok4 is True, fast_ok4)
+    check("fast_gate.selfkill_blocked",
+          msg_sk.startswith("FAILED") and "effects[0]" in msg_sk
+          and "kill(piece_at(action.to))" in msg_sk
+          and ctx_sk.finished is False and published4 == []
+          and ar4.validation.get("ok") is False,
+          (msg_sk[:240], published4))
+    check("fast_gate.selfkill_recorded_in_validations",
+          any(v.get("tool") == "finish" and v.get("ok") is False
+              and any("kill(piece_at(action.to))" in e for e in (v.get("errors") or []))
+              for v in (ar4.validations or [])),
+          ar4.validations)
+
 
 # ── 落点软警告：place 棋子没写 place_targets（ENG-P0-017）───────────────
 def _place_games():
@@ -1052,12 +1089,308 @@ def t_rules_section_and_dotted_paths():
           (p1, p2, p3, p4, e1, e2, e3, e4))
 
 
+# ── effects 自走自亡硬校验（ENG-P0-034 · QA-LIVE-010 C3/C3b）────────────────
+# 真机交付里出现的 footgun 原样（live10 C3/C3b 的 effects）：动作后 kill(piece_at(action.to))
+# 取到的是刚落位的自己 → 每走一步少一子、进区域/判胜类条件永不成立。
+_SELFKILL_EFFECT = {
+    "on": "on_move",
+    "when": {"!=": [{"piece_at": {"var": "action.to"}}, None]},
+    "do": [{"kill": {"piece_at": {"var": "action.to"}}}],
+}
+
+
+def t_effects_selfkill_gate():
+    from v4_fixtures import doubeast_game
+
+    # (1) C3 形状 → selftest 硬错误（validate 因此 FAILED、不发布）
+    g = doubeast_game()
+    g["effects"] = [json.loads(json.dumps(_SELFKILL_EFFECT))]
+    d = _run_selftest(_mk_selftest_root(g), 4)
+    errs = " ".join(d.get("errors") or [])
+    check("selfkill.c3_shape_blocked",
+          d.get("ok") is False and len(d.get("errors") or []) == 1,
+          (d.get("ok"), errs[:200]))
+    check("selfkill.error_names_site",
+          "effects[0]" in errs and "on=on_move" in errs
+          and "kill(piece_at(action.to))" in errs, errs[:240])
+    check("selfkill.error_explains_order",
+          "执行之后" in errs and "敌子" in errs and "captured" in errs
+          and "action.captured" in errs and "null" in errs, errs[:400])
+    check("selfkill.error_explains_consequence",
+          "走子自己" in errs and "每走一步少一子" in errs and "判胜条件" in errs,
+          errs[:400])
+    check("selfkill.error_gives_fix",
+          "删掉这条 kill" in errs and "self" in errs and "when" in errs, errs[:400])
+    # 文案必须棋种无关（不含棋种名 / 棋种专有词）
+    check("selfkill.error_is_game_agnostic",
+          all(w not in errs for w in ("斗兽棋", "五子棋", "黑白棋", "象棋", "翻转棋",
+                                      "兽穴")), errs[:300])
+    # (1b) validate 层（非快速通道）同样 FAILED：run_validation → check_engine → selftest
+    import asyncio
+    from agent.workspace import Build
+    from agent.validate import run_validation
+    b_v = Build("v4g-selfkill-validate", _mk_selftest_root(g))
+    b_v.base_hashes = {}
+    res_v = asyncio.run(run_validation(b_v, "xiangqi", deep=False))
+    check("selfkill.validate_failed",
+          res_v.get("ok") is False
+          and any("kill(piece_at(action.to))" in e for e in (res_v.get("errors") or [])),
+          res_v.get("errors"))
+
+    # (2) 把 effects 清空（其余一字不动）→ 0 error / 0 warning（live10 V3 对照）
+    g2 = doubeast_game()
+    g2["effects"] = []
+    d2 = _run_selftest(_mk_selftest_root(g2), 4)
+    check("selfkill.cleared_zero_error_warning",
+          d2.get("ok") is True and not (d2.get("errors") or [])
+          and not (d2.get("warnings") or []),
+          (d2.get("ok"), d2.get("errors"), d2.get("warnings")))
+
+    # (3) dest 同义（on_place 落子后 kill(piece_at(dest))）→ 同样硬拦
+    op = gomoku_game(5)
+    op["effects"] = [{"on": "on_place",
+                      "do": [{"kill": {"piece_at": {"var": "dest"}}}]}]
+    d3 = _run_selftest(_mk_selftest_root(op), 4)
+    e3 = " ".join(d3.get("errors") or [])
+    check("selfkill.dest_place_blocked",
+          d3.get("ok") is False and "kill(piece_at(dest))" in e3 and "on=on_place" in e3,
+          e3[:240])
+
+    # (4) 包在 if 里的同类 kill 也拦（递归遍历 do/when）
+    nested = gomoku_game(5)
+    nested["effects"] = [{"on": "on_move", "do": [
+        {"if": [{"!=": [{"piece_at": {"var": "dest"}}, None]},
+                {"kill": {"piece_at": {"var": "dest"}}}, None]}]}]
+    d4 = _run_selftest(_mk_selftest_root(nested), 4)
+    check("selfkill.nested_if_blocked",
+          d4.get("ok") is False
+          and "kill(piece_at(dest))" in " ".join(d4.get("errors") or []),
+          (d4.get("errors") or [""])[0][:200])
+
+    # (5) 不误伤（运行时）：kill(captured) / kill(piece_at(action.from)) 都是无害写法
+    safe = doubeast_game()
+    safe["effects"] = [
+        {"on": "on_capture", "do": [{"kill": {"var": "captured"}}]},
+        {"on": "on_move", "do": [{"kill": {"piece_at": {"var": "action.from"}}}]},
+    ]
+    d5 = _run_selftest(_mk_selftest_root(safe), 4)
+    check("selfkill.negatives_not_flagged",
+          d5.get("ok") is True and not (d5.get("errors") or []),
+          (d5.get("ok"), d5.get("errors")))
+
+    # (6) 纯函数口径：只看 on_move/on_place/on_capture；只认 kill 直接参数 piece_at(action.to|dest)
+    import selftest as sft
+
+    def _mk(effs):
+        return sft.effects_selfkill_errors({"effects": effs})
+
+    check("selfkill.pure_ignores_turn_events",
+          _mk([{"on": "on_turn_start",
+                "do": [{"kill": {"piece_at": {"var": "dest"}}}]},
+               {"on": "on_turn_end",
+                "do": [{"kill": {"piece_at": {"var": "action.to"}}}]}]) == [])
+    check("selfkill.pure_ignores_other_vars",
+          _mk([{"on": "on_move", "do": [{"kill": {"piece_at": {"var": "action.from"}}}]},
+               {"on": "on_move", "do": [{"kill": {"var": "captured"}}]},
+               {"on": "on_move", "do": [{"kill": {"var": "self"}}]},
+               {"on": "on_move", "do": [{"kill": {"piece_at": {"var": "pos"}}}]},
+               {"on": "on_move", "do": [{"kill": {"var": "piece_at"}}]}]) == [])
+    check("selfkill.pure_alias_and_subpath",
+          len(_mk([{"on": "move",
+                    "do": [{"kill": {"piece_at": {"var": "action.to.0"}}}]}])) == 1
+          and len(_mk([{"on": "effect.on_move",
+                        "do": [{"kill": {"piece_at": {"var": "dest"}}}]}])) == 1
+          and len(_mk([{"on": "capture",
+                        "do": [{"kill": {"piece_at": {"var": "action.to"}}}]}])) == 1
+          # 直接参数不是 piece_at(...)（如 if 包住的）→ 纯函数不判，交给 selftest 递归口径
+          and _mk([{"on": "on_move",
+                    "do": [{"kill": {"if": [True, {"piece_at": {"var": "dest"}}, None]}}]}]) == [])
+
+
+# ── eval_rule.apply_action：真走一步/多步看结算（ENG-P0-034 · V4.1.2）────────
+def t_eval_rule_apply_action():
+    import asyncio
+    import copy
+    from agent.workspace import Build
+    from agent.tools import ToolContext, dispatch
+    from core.lang.engine import RulesEngine
+    from core import paths
+    from v4_fixtures import doubeast_game
+
+    def mk_call(game, name):
+        root = _mk_selftest_root(game)
+        ctx = ToolContext(Build(name, root), "xiangqi")
+
+        def call(args):
+            txt = asyncio.run(dispatch(ctx, "eval_rule", args))
+            try:
+                return json.loads(txt)
+            except Exception:
+                return {"raw": txt}
+
+        return ctx, call
+
+    # (1) 五子棋：真落一步；给了 apply_action 可省 expr（只返回结算信息）
+    ctx1, call1 = mk_call(gomoku_game(), "v4g-apply-gomoku")
+    r1 = call1({"apply_action": {"type": "place", "to": [0, 0], "side": "red"}})
+    check("apply_action.place_no_expr_ok",
+          r1.get("ok") is True and r1.get("applied") == 1
+          and (r1.get("status") or {}).get("state") == "playing"
+          and r1.get("current_turn") == "black"
+          and r1.get("alive") == {"red": 1} and "value" not in r1, r1)
+    # (2) apply_action + expr：在结算后的局面上求值（value 取的是走完后的局面）
+    r2 = call1({"apply_action": {"type": "place", "to": [1, 1], "side": "red"},
+                "expr": {"len": {"var": "pieces"}}})
+    check("apply_action.expr_after_state",
+          r2.get("ok") is True and r2.get("value") == 1 and r2.get("applied") == 1
+          and (r2.get("status") or {}).get("state") == "playing", r2)
+    # (3) 动作数组：按顺序依次执行（红落 → 黑落 → 回到红）
+    r3 = call1({"apply_action": [
+        {"type": "place", "to": [2, 2], "side": "red"},
+        {"type": "place", "to": [3, 3], "side": "black"}]})
+    check("apply_action.sequence",
+          r3.get("ok") is True and r3.get("applied") == 2
+          and r3.get("current_turn") == "red"
+          and r3.get("alive") == {"red": 1, "black": 1}, r3)
+    # (4) 非法动作 → ok=false +「动作非法/游戏已结束」+ 可操作 hint
+    r4 = call1({"apply_action": {"type": "move", "piece_id": "nope",
+                                 "to": [0, 0], "side": "red"}})
+    check("apply_action.illegal_rejected",
+          r4.get("ok") is False and "动作非法/游戏已结束" in str(r4.get("error"))
+          and "legal_actions" in str(r4.get("hint")) and r4.get("applied") == 0, r4)
+    # (5) 入参形状校验
+    r5a = call1({"apply_action": []})
+    r5b = call1({"apply_action": "place [0,0]"})
+    r5c = call1({"apply_action": [1, 2]})
+    check("apply_action.bad_shape_errors",
+          all(x.get("ok") is False for x in (r5a, r5b, r5c))
+          and "空数组" in str(r5a.get("error"))
+          and "动作对象或动作数组" in str(r5b.get("error"))
+          and "dict" in str(r5c.get("error")),
+          (r5a.get("error"), r5b.get("error"), r5c.get("error")))
+    # (6) 省略 apply_action → 与旧返回体完全一致（无 status/current_turn 字段）
+    r6 = call1({"expr": {"len": {"var": "pieces"}}})
+    check("apply_action.omitted_backward_compat",
+          set(r6.keys()) == {"ok", "scope", "side", "value"} and r6.get("value") == 0, r6)
+
+    # (7) 斗兽棋入穴（live 局面）：apply_action 真走一步 → ended / winner=red / den_reached
+    gd = doubeast_game()
+    root2 = _mk_selftest_root(gd)
+    ctx2 = ToolContext(Build("v4g-apply-doubeast", root2), "xiangqi")
+
+    def call2(args):
+        txt = asyncio.run(dispatch(ctx2, "eval_rule", args))
+        try:
+            return json.loads(txt)
+        except Exception:
+            return {"raw": txt}
+
+    eng = RulesEngine({}, game=gd, game_id="xiangqi")
+    st = eng.new_state()
+    for p in st["pieces"]:
+        if p.get("id") == "r_wolf":
+            p["position"] = [3, 1]
+    acts = eng.legal_actions(st, side="red")
+    den = [a for a in acts if a.get("piece_id") == "r_wolf" and a.get("to") == [3, 0]]
+    check("apply_action.fixture_den_move_legal", len(den) == 1, acts[:3])
+    sdir = Path(tempfile.mkdtemp(prefix="v4g-state-"))
+    (sdir / "xiangqi").mkdir(parents=True)
+    sf = sdir / "xiangqi" / "board_state.json"
+    sf.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+    before_bytes = sf.read_bytes()
+    orig_state_dir = paths.STATE_DIR
+    paths.STATE_DIR = sdir
+    try:
+        r7 = call2({"scope": "live", "apply_action": den[0]})
+        after_bytes = sf.read_bytes()
+        r7b = call2({"scope": "live",
+                     "apply_action": den[0],
+                     "expr": {"len": {"var": "pieces"}}})
+        after_bytes2 = sf.read_bytes()
+    finally:
+        paths.STATE_DIR = orig_state_dir
+    check("apply_action.den_move_ends_game",
+          r7.get("ok") is True and r7.get("applied") == 1
+          and (r7.get("status") or {}).get("state") == "ended"
+          and (r7.get("status") or {}).get("winner") == "red"
+          and (r7.get("status") or {}).get("win_condition") == "den_reached",
+          r7)
+    check("apply_action.read_only_live_state",
+          before_bytes == after_bytes == after_bytes2
+          and ctx2.writes == 0 and ctx2.rules_modified is False,
+          (len(before_bytes), len(after_bytes), ctx2.writes))
+    check("apply_action.expr_on_ended_state",
+          r7b.get("ok") is True and isinstance(r7b.get("value"), int)
+          and (r7b.get("status") or {}).get("state") == "ended", r7b)
+
+    # (8) 已结束的局面再传动作 → ok=false（不执行、不静默）
+    ended = copy.deepcopy(st)
+    eng.apply_action(ended, den[0])            # 走完这一步，ended/red/den_reached
+    sf.write_text(json.dumps(ended, ensure_ascii=False), encoding="utf-8")
+    paths.STATE_DIR = sdir
+    try:
+        r8 = call2({"scope": "live", "apply_action": den[0]})
+    finally:
+        paths.STATE_DIR = orig_state_dir
+    check("apply_action.ended_state_rejected",
+          r8.get("ok") is False and "游戏已结束" in str(r8.get("error"))
+          and r8.get("applied") == 0, r8)
+
+    # (9) 复现 live10 C3 的自毁：同一入穴动作，加了那条 effects 后 → playing 且红方少 1 子
+    gs = doubeast_game()
+    gs["effects"] = [copy.deepcopy(_SELFKILL_EFFECT)]
+    root3 = _mk_selftest_root(gs)
+    ctx3 = ToolContext(Build("v4g-apply-selfkill", root3), "xiangqi")
+
+    def call3(args):
+        txt = asyncio.run(dispatch(ctx3, "eval_rule", args))
+        try:
+            return json.loads(txt)
+        except Exception:
+            return {"raw": txt}
+
+    eng3 = RulesEngine({}, game=gs, game_id="xiangqi")
+    st3 = eng3.new_state()
+    for p in st3["pieces"]:
+        if p.get("id") == "r_wolf":
+            p["position"] = [3, 1]
+    acts3 = eng3.legal_actions(st3, side="red")
+    den3 = [a for a in acts3 if a.get("piece_id") == "r_wolf" and a.get("to") == [3, 0]]
+    sdir3 = Path(tempfile.mkdtemp(prefix="v4g-state3-"))
+    (sdir3 / "xiangqi").mkdir(parents=True)
+    (sdir3 / "xiangqi" / "board_state.json").write_text(
+        json.dumps(st3, ensure_ascii=False), encoding="utf-8")
+    paths.STATE_DIR = sdir3
+    try:
+        r9 = call3({"scope": "live", "apply_action": den3[0]})
+    finally:
+        paths.STATE_DIR = orig_state_dir
+    check("apply_action.demo_c3_selfkill",
+          r9.get("ok") is True and (r9.get("status") or {}).get("state") == "playing"
+          and (r9.get("alive") or {}).get("red") == 5,
+          r9)
+
+    # (10) 留痕：apply_action 进 _note_tool 参数摘要；只返回结算时结果摘要带 status
+    import agent.runtime as rt
+    ar = rt.AgentRuntime()
+    ar._note_tool("eval_rule",
+                  {"apply_action": {"type": "place", "to": [0, 0], "side": "red"}},
+                  json.dumps(r1, ensure_ascii=False))
+    a0 = ar.tool_log[-1]
+    check("apply_action.trace_has_param_and_status",
+          a0.get("n") == "eval_rule" and a0.get("ok") is True
+          and "apply_action" in a0.get("a", "")
+          and "applied=1" in a0.get("a", "")
+          and "status=playing" in a0.get("a", ""), a0)
+
+
 def main() -> int:
     for fn in (t_gomoku, t_othello, t_doubeast, t_engine_generic,
                t_validation_gates, t_fast_path_gate, t_place_target_warning,
                t_place_collinear_warning, t_semantic_errors_explicit,
                t_place_moves_gate, t_eval_rule_tool,
-               t_rules_section_and_dotted_paths):
+               t_rules_section_and_dotted_paths,
+               t_effects_selfkill_gate, t_eval_rule_apply_action):
         try:
             fn()
         except Exception as e:

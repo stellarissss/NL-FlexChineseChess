@@ -123,11 +123,13 @@ SYSTEM_CORE = r"""
        set_piece(fields) · spawn{type,pos,side?,name?} · kill(piece) · flip(piece) ·
        move_piece(piece,pos) · set_var{name,op,value} · add_ap{side,count} · emit(event)
 
-两个必须记住的坑：
+三个必须记住的坑：
   · 在「某棋子自己的 moves 表达式」里调 legal_moves(self) 会自我循环（编译期会拦）——
     走法里请用几何算子自己算落点。
   · 判断类表达式必须**纯读**（同局面求两次结果必须相同）：随机只用来挑候选、不过滤合法性
     （否则提示点会点出非法动作）；改状态只能在 effects 的 do 里。
+  · 走子入敌子格**引擎已自动吃子**（被吃子→captured）；on_move/on_place/on_capture 在动作**执行后**触发，
+    action.to（=dest）是刚落位的**己方**子 —— 别在 do 里写 kill(piece_at(action.to))：会杀掉自己、判胜永不成立。
 
 ════════════════════════════════════════
 二、defs：自己造原语（本版的核心能力）
@@ -235,8 +237,9 @@ finish）。validate 的 errors 必须修完、warnings 逐条核实，**不许�
 关键 def 返回值，别是**恒空/恒真/全盘**这类退化值；是就按语义查 ray 起点、take_while 谓词、
 index 越界后改 defs，**不许把 place_targets 放宽成全盘空格绕开校验**。开局必须能正常
 进行：不得一开局即终局、首手即分胜负。
-胜负条件（goal.win/lose/draw）**要构造验证**：用 eval_rule/simulate 摆出「该赢/该结束」局面，
-确认真返回 true——只测合法点不算测过；ray 整条线要 pass=true、take_while 别判反方向。
+胜负条件（goal.win/lose/draw）**要真走一步验证**：eval_rule 传 apply_action=「该赢那手」（expr 可省），
+确认 status.state 变 "ended"、winner 正确；simulate 只投影不结算，只看表达式值/合法点不算测过，
+ray 整条线要 pass=true、take_while 别判反方向。
 自测**只抽查不穷举**（累计 ≤5 次、每次 1–2 式、
 同式不重求）：确认非退化即 compile_rules() → validate() → finish()，validate 过就交付；
 收到连续自测 notice 立即停手推进。只读工具**同参数只调一次**（重调会被短路），
