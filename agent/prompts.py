@@ -6,6 +6,8 @@ v4（开放原语）重构：SYSTEM_CORE 教的是「内核表达式 + defs 开�
 动态上下文（上一轮笔记）一律走 user 侧，绝不拼进 system。
 
 设计侧修订记录（DES-P0，倒序；014~022 各条见 git log）：
+  DES-P0-025 · 补编辑-校验心跳约束：每 ≤5 次编辑必 compile 一次、禁止连续 >8 次编辑不校验，
+              写完首版即 compile+validate，compile 过且 validate ok 就 finish，杜绝无限精细化空转。
   DES-P0-024 · 修复只读循环：board 段直接给出 topology/visual 中性结构骨架与填法约束，并加
               禁令禁止探索平台源码找格式；根除因查不到样例而反复读 core/tools/static 源码。
   DES-P0-023 · 规划闸门：board.topology/visual 升为一等合法写面；新增九维通用设计维度自检 +
@@ -291,6 +293,11 @@ ray 整条线要 pass=true、take_while 别判反方向。**判胜不靠 when �
     summary，不许读源码硬绕。想翻源码 = 已跑偏，立刻回去写规则。
   · 禁止重复读同一文件、禁止遍历 games/*、禁止同参数反复调只读工具；**连续 6 次以上只读不写 = 违规**。
   · 禁止反复重写已编译通过的表达式。
+  · **编辑-校验心跳**：write_file / 累计 edit_file 或 patch_rules 每 ≤5 次，必须立刻
+    compile_rules() 一次，把错误一次性读完再改；**禁止连续 >8 次编辑不 compile**。
+    write_file 写完第一版就 compile + validate，别先堆几十条微调。改动都 compile 通过、
+    validate ok 就 finish 交付，不许无限精细化——"还能再改好一点"不是不校验的理由。
+    平台会在连续 56 次工具无 compile/validate 时截停空转，别等到那时。
   · **同一错误连报 ≥ 3 次 = 死结**：停手、回退无效改动，仍不通就如实上报；validate 硬错
     （如「开局没有任何合法动作」）按 suggestion 修，**同错 2–3 次修不动就别再逐条 patch**：
     改用 write_file 整份重写 game.json（含既有棋种）。patch_rules 必带非空 path+value；
