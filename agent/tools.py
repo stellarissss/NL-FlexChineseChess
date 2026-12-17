@@ -675,6 +675,73 @@ def _defs_catalog(ctx: "ToolContext") -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def _sudden_drop_reason(old_text: str, new_text: str, command: str = "",
+                        args: Dict[str, Any] | None = None) -> str:
+    """game.json 整份覆盖时的"定义骤降"保护（V420 §6）。
+
+    返回 '' 表示放行；非空串为拒绝原因。
+
+    判定只针对"仍是同一棋种却把定义/棋子抹掉大半"的事故：
+      · defs 键数或 pieces 键数相对旧内容骤降 > 50%；
+      · 且棋种身份未变（meta.name / board.size 都没变、棋子词表也没整体换血）；
+      · 且玩家没有明确要求精简。
+    换棋种（改名 / 换尺寸 / 新棋子词表）走合法通道，不拦；新建 game 目录本就
+    没有旧文件，更不拦。阈值取 0.5 只为拦"腰斩级"误删，正常增删不误报。
+    """
+    args = args or {}
+    # 显式放行：工具参数或玩家指令明确要求精简
+    if args.get("allow_defs_drop") or args.get("force"):
+        return ""
+    try:
+        old = json.loads(old_text)
+        new = json.loads(new_text)
+    except Exception:
+        return ""  # 解析失败交给 compile 门禁，不在这里制造误报
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return ""
+
+    old_defs = old.get("defs") if isinstance(old.get("defs"), dict) else {}
+    new_defs = new.get("defs") if isinstance(new.get("defs"), dict) else {}
+    old_pieces = old.get("pieces") if isinstance(old.get("pieces"), dict) else {}
+    new_pieces = new.get("pieces") if isinstance(new.get("pieces"), dict) else {}
+
+    def drop(o, n):
+        return (len(o) - len(n)) / len(o) if o else 0.0
+
+    d_defs, d_pieces = drop(old_defs, new_defs), drop(old_pieces, new_pieces)
+    LIMIT = 0.5
+    if d_defs <= LIMIT and d_pieces <= LIMIT:
+        return ""
+
+    # —— 合法换棋种 / 整份重写通道：身份或棋子词表整体改变即放行 ——
+    old_name = str((old.get("meta") or {}).get("name") or "")
+    new_name = str((new.get("meta") or {}).get("name") or "")
+    if old_name and new_name and old_name != new_name:
+        return ""
+    old_size = (old.get("board") or {}).get("size")
+    new_size = (new.get("board") or {}).get("size")
+    if (old_size or new_size) and old_size != new_size:
+        return ""
+    if old_pieces and new_pieces:
+        inter = set(old_pieces) & set(new_pieces)
+        # 新棋子词表几乎全是新名字 → 换棋种，不是误删
+        if not inter or len(inter) / len(new_pieces) < 0.25:
+            return ""
+    cmd = str(command or "")
+    if any(k in cmd for k in ("精简", "删减", "减少棋子", "删除棋子", "只保留", "去掉棋子")):
+        return ""
+
+    parts = []
+    if d_defs > LIMIT:
+        parts.append(f"defs 定义 {len(old_defs)}→{len(new_defs)}（-{d_defs:.0%}）")
+    if d_pieces > LIMIT:
+        parts.append(f"pieces 棋子 {len(old_pieces)}→{len(new_pieces)}（-{d_pieces:.0%}）")
+    return ("写入保护：本次整份重写使 " + "、".join(parts) +
+            "，疑似误删既有定义。请改用 patch_rules 定点修改或结构化 merge 保留原定义；"
+            "若确为换棋种/精简，请新建 games/<game> 目录，"
+            "或在 write_file 传 allow_defs_drop=true。")
+
+
 async def dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
     try:
         return _clip(await _dispatch(ctx, name, args or {}))
@@ -711,6 +778,17 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         content = args.get("content")
         if content is None:
             return "ERROR: content 不能为空"
+        # V420 §6：整份覆盖既有 game.json 时拦"定义骤降"误删；换棋种/精简走合法通道。
+        if _GAME_JSON_RE.match(rel):
+            try:
+                old_text = b.read(rel)
+            except Exception:
+                old_text = None  # 新文件（换棋种通道）无旧内容可比对
+            if old_text is not None:
+                why = _sudden_drop_reason(old_text, str(content),
+                                          getattr(ctx, "command", ""), args)
+                if why:
+                    return f"ERROR: {why}"
         b.write(rel, content)
         ctx.writes += 1
         ctx.cancel_fast_path(f"write_file 整文件写 {rel}")

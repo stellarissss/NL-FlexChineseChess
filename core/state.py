@@ -68,6 +68,11 @@ class GameSession:
                 board["geometry"] = copy.deepcopy(new_board["geometry"])
             if new_board.get("appearance"):
                 board["appearance"] = copy.deepcopy(new_board["appearance"])
+            # V420 §3：topology/visual 存在就覆盖，不存在就保留磁盘旧值（不清空），
+            # 兼容只派生 geometry/appearance 的旧 build。
+            for key in ("topology", "visual"):
+                if isinstance(new_board.get(key), dict):
+                    board[key] = copy.deepcopy(new_board[key])
             self.configs["board"] = board
 
         for key, value in derived.items():
@@ -113,6 +118,7 @@ class GameSession:
             self.configs, self.config_files = self._read_configs(self.game_id, self.build_dir)
             self.engine = load_engine(self.game_id, self.build_dir, self.configs)
             self._sync_manifest_interaction()
+            self._sync_manifest_identity()
             self._apply_derived_configs()
             if full or not self.state:
                 self.state = self._read_state()
@@ -173,6 +179,61 @@ class GameSession:
             print(f"[config] manifest.interaction 已按引擎回填：{cur!r} → {inter!r}")
         except Exception as e:
             print(f"[config] manifest.interaction 回填失败（不影响运行）: {e}")
+
+    def _sync_manifest_identity(self):
+        """manifest 的 name/width/height 以 game.json 为 SSOT 派生（V420 §3）。
+
+        Agent 换棋种只改 game.json 的 meta.name 与 board.size，仓库静态的
+        manifest.json 副本不会自动更新（与 ENG-P0-024 的 interaction 过期同源）。
+        这里在内存里覆盖 name/width/height，让 /api/game/meta 与 `_decorate`
+        读到真值；磁盘回填带 try/except，并沿用「出厂代码根不回写、不弄脏 git
+        工作区」的既有规则。只改这三个身份字段，不碰其它 manifest 声明。
+        """
+        eng = self.engine
+        if eng is None:
+            return
+        game = getattr(eng, "game", None)
+        if not isinstance(game, dict) or not game:
+            return
+        updates: Dict[str, Any] = {}
+        meta = game.get("meta") if isinstance(game.get("meta"), dict) else {}
+        name = meta.get("name")
+        if isinstance(name, str) and name:
+            updates["name"] = name
+        board = game.get("board") if isinstance(game.get("board"), dict) else {}
+        size = board.get("size")
+        if isinstance(size, (list, tuple)) and len(size) == 2:
+            try:
+                w, h = int(size[0]), int(size[1])
+                if w > 0 and h > 0:
+                    updates["width"] = w
+                    updates["height"] = h
+            except (TypeError, ValueError):
+                pass
+        if not updates:
+            return
+        m = dict(self.manifest or {})
+        m.update(updates)
+        self.manifest = m
+        # 磁盘回填（出厂代码根跳过，避免弄脏仓库源文件）
+        try:
+            if Path(self.build_dir).resolve() == Path(paths.CODE_ROOT).resolve():
+                return
+        except Exception:
+            pass
+        try:
+            p = self._game_dir(self.game_id, self.build_dir) / "manifest.json"
+            if not p.exists():
+                return
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or all(raw.get(k) == v for k, v in updates.items()):
+                return
+            raw.update(updates)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, p)
+        except Exception as e:
+            print(f"[config] manifest 身份字段回填失败（不影响运行）: {e}")
 
     def _read_configs(self, game_id: str, build_dir: Path):
         cfg_dir = self._game_dir(game_id, build_dir) / "configs"

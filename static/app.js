@@ -192,7 +192,7 @@ class XiangqiBoard extends HTMLElement {
         </div>
 
         <header class="header">
-            <h1 id="game-title">无限制象棋<span class="version-badge" title="AI Agent 驱动版"><b>v4.1.2</b></span></h1>
+            <h1 id="game-title">无限制象棋<span class="version-badge" title="AI Agent 驱动版"><b>v4.2.0</b></span></h1>
             <div class="header-actions">
                 <span id="turn-indicator">红方回合</span>
                 <button id="btn-settings" class="btn-icon" title="设置">⚙</button>
@@ -3654,9 +3654,395 @@ class XiangqiBoard extends HTMLElement {
         }
     }
 
+    // ════════════════════════════════════════════════════════════════════
+    // V420 §4 · 声明式棋盘拓扑渲染器（新路径）
+    // 触发条件：configs.board.topology 存在且 version === 1；否则下方旧路径
+    // 逐字节保持原样（象棋/五子棋/黑白棋/斗兽棋零回归）。
+    // 设计纪律：不写死棋种、不写死颜色——颜色一律取自 topology / appearance，
+    // 仅在缺失或对比度不足时给可访问性缺省值。
+    // ════════════════════════════════════════════════════════════════════
+    _activeTopology() {
+        const t = this.configs?.board?.topology;
+        if (!t || typeof t !== 'object' || Array.isArray(t)) return null;
+        if (t.version !== 1) {
+            if (t.version !== undefined && !this._topoWarned) {
+                console.warn(`[V420] board.topology.version=${t.version} 不受支持，回退旧几何路径`);
+                this._topoWarned = true;
+            }
+            return null;
+        }
+        return t;
+    }
+
+    _topoGrid(topo) {
+        const g = (topo?.grid && typeof topo.grid === 'object' && !Array.isArray(topo.grid)) ? topo.grid : {};
+        const geo = this.configs?.board?.geometry || {};
+        const size = this.configs?.board?.size;
+        const pick = (v, fb) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.trunc(Number(v)) : fb);
+        const cols = pick(g.cols, pick(geo.width, Array.isArray(size) ? pick(size[0], 9) : 9));
+        const rows = pick(g.rows, pick(geo.height, Array.isArray(size) ? pick(size[1], 10) : 10));
+        const ratio = Number(g.cellRatio);
+        return {
+            cols, rows,
+            cellRatio: Number.isFinite(ratio) && ratio > 0 ? ratio : 1,
+            gaps: Array.isArray(g.gaps) ? g.gaps : []
+        };
+    }
+
+    _topoVisual(visual) {
+        const v = (visual && typeof visual === 'object' && !Array.isArray(visual)) ? visual : {};
+        const obj = x => (x && typeof x === 'object' && !Array.isArray(x)) ? x : {};
+        return {
+            face: obj(v.piece_face),
+            labelStyle: obj(v.label_style),
+            layers: Array.isArray(v.layers) && v.layers.length
+                ? v.layers : ['zones', 'lines', 'grid', 'markers', 'pieces'],
+            visibility: obj(v.visibility),
+            phases: Array.isArray(v.phases) ? v.phases : []
+        };
+    }
+
+    _topoBoardBg(layout) {
+        return layout?.appearance?.background_color || '#f0d9b5';
+    }
+
+    // 颜色工具：支持 #rgb / #rrggbb / rgb()，算 WCAG 对比度；
+    // 不达标时回退到黑/白中对比度更高者（线/区 ≥3:1，文字 ≥4.5:1）。
+    _topoRgb(color) {
+        if (typeof color !== 'string') return null;
+        const c = color.trim();
+        let m = /^#([0-9a-f]{3})$/i.exec(c);
+        if (m) return [0, 1, 2].map(i => parseInt(m[1][i] + m[1][i], 16));
+        m = /^#([0-9a-f]{6})$/i.exec(c);
+        if (m) return [0, 2, 4].map(i => parseInt(m[1].slice(i, i + 2), 16));
+        m = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i.exec(c);
+        if (m) return [m[1], m[2], m[3]].map(v => Math.max(0, Math.min(255, Math.round(Number(v)))));
+        return null;
+    }
+
+    _topoLuminance(rgb) {
+        const ch = rgb.map(v => {
+            const s = v / 255;
+            return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+    }
+
+    _topoContrast(a, b) {
+        const la = this._topoLuminance(a), lb = this._topoLuminance(b);
+        return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+    }
+
+    _topoReadable(color, bg, minRatio) {
+        const bgRgb = this._topoRgb(bg) || [240, 217, 181];
+        const fgRgb = this._topoRgb(color);
+        if (!fgRgb) return color || (this._topoLuminance(bgRgb) > 0.45 ? '#1a1a1a' : '#ffffff');
+        if (this._topoContrast(fgRgb, bgRgb) >= minRatio) return color;
+        const dark = [26, 26, 26], light = [255, 255, 255];
+        return this._topoContrast(dark, bgRgb) >= this._topoContrast(light, bgRgb)
+            ? '#1a1a1a' : '#ffffff';
+    }
+
+    _topoComposite(fg, bg, opacity) {
+        const f = this._topoRgb(fg), b = this._topoRgb(bg) || [240, 217, 181];
+        if (!f) return bg;
+        const a = Number.isFinite(Number(opacity)) ? Math.max(0, Math.min(1, Number(opacity))) : 0.2;
+        return '#' + f.map((v, i) => Math.round(v * a + b[i] * (1 - a))
+            .toString(16).padStart(2, '0')).join('');
+    }
+
+    _topoEl(tag, attrs, parent) {
+        const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+        for (const k in attrs) {
+            if (attrs[k] !== null && attrs[k] !== undefined) el.setAttribute(k, String(attrs[k]));
+        }
+        if (parent) parent.appendChild(el);
+        return el;
+    }
+
+    _topoPathD(points) {
+        return points.map((p, i) => `${i ? 'L' : 'M'} ${p[0]} ${p[1]}`).join(' ');
+    }
+
+    _topoOffsetPolyline(points, dist) {
+        const normals = [];
+        for (let i = 0; i < points.length - 1; i++) {
+            const dx = points[i + 1][0] - points[i][0];
+            const dy = points[i + 1][1] - points[i][1];
+            const len = Math.hypot(dx, dy) || 1;
+            normals.push([-dy / len, dx / len]);
+        }
+        return points.map((p, i) => {
+            let nx, ny;
+            if (i === 0) { [nx, ny] = normals[0]; }
+            else if (i === points.length - 1) { [nx, ny] = normals[normals.length - 1]; }
+            else {
+                nx = (normals[i - 1][0] + normals[i][0]) / 2;
+                ny = (normals[i - 1][1] + normals[i][1]) / 2;
+                const l = Math.hypot(nx, ny) || 1;
+                nx /= l; ny /= l;
+            }
+            return [p[0] + nx * dist, p[1] + ny * dist];
+        });
+    }
+
+    // gaps：{axis:'h'|'v', at:<线号>, from,to}（行线 at=row / 列线 at=col）
+    // 从整条网格线中扣掉 [from,to] 区间，用于河界/断口；格式未知时忽略。
+    _topoGapRanges(gaps, axis, at, lo, hi) {
+        let ranges = [[lo, hi]];
+        for (const gap of gaps || []) {
+            if (!gap || typeof gap !== 'object' || Array.isArray(gap)) continue;
+            const ax = String(gap.axis ?? gap.dir ?? gap.direction ?? '').toLowerCase();
+            const isH = ax === 'h' || ax === 'horizontal' || ax === 'row';
+            const isV = ax === 'v' || ax === 'vertical' || ax === 'col';
+            if (!isH && !isV) continue;
+            const gAxis = isH ? 'h' : 'v';
+            const gAt = Number(gap.at ?? (gAxis === 'h' ? gap.row : gap.col));
+            const sRaw = gap.from ?? gap.start ?? (gAxis === 'h' ? gap.x1 : gap.y1);
+            const eRaw = gap.to ?? gap.end ?? (gAxis === 'h' ? gap.x2 : gap.y2);
+            const gFrom = Number(sRaw === undefined ? lo : sRaw);
+            const gTo = Number(eRaw === undefined ? hi : eRaw);
+            if (gAxis !== axis || !Number.isFinite(gAt) || gAt !== at
+                || !Number.isFinite(gFrom) || !Number.isFinite(gTo)) continue;
+            const a = Math.max(lo, Math.min(gFrom, gTo));
+            const b = Math.min(hi, Math.max(gFrom, gTo));
+            if (b <= a) continue;
+            const next = [];
+            for (const [s, e] of ranges) {
+                if (b <= s || a >= e) { next.push([s, e]); continue; }
+                if (a > s) next.push([s, a]);
+                if (b < e) next.push([b, e]);
+            }
+            ranges = next;
+        }
+        return ranges;
+    }
+
+    drawGrid(group, grid, ctx) {
+        const g = this._topoEl('g', { class: 'topo-grid' }, group);
+        const sw = String(Number(ctx.gridThickness) > 0 ? ctx.gridThickness : 0.03);
+        for (let r = 0; r < grid.rows; r++) {
+            for (const [a, b] of this._topoGapRanges(grid.gaps, 'h', r, 0, grid.cols - 1)) {
+                if (b > a) this._topoEl('line',
+                    { x1: a, y1: r, x2: b, y2: r, stroke: ctx.lineColor, 'stroke-width': sw }, g);
+            }
+        }
+        for (let c = 0; c < grid.cols; c++) {
+            for (const [a, b] of this._topoGapRanges(grid.gaps, 'v', c, 0, grid.rows - 1)) {
+                if (b > a) this._topoEl('line',
+                    { x1: c, y1: a, x2: c, y2: b, stroke: ctx.lineColor, 'stroke-width': sw }, g);
+            }
+        }
+    }
+
+    drawLines(group, lines, ctx) {
+        const g = this._topoEl('g', { class: 'topo-lines' }, group);
+        (lines || []).forEach((ln, i) => {
+            if (!ln || !Array.isArray(ln.points)) return;
+            const pts = ln.points
+                .map(p => Array.isArray(p) ? [Number(p[0]), Number(p[1])] : null)
+                .filter(p => p && p.every(Number.isFinite));
+            if (pts.length < 2) return;
+            const width = Number(ln.width) > 0 ? Number(ln.width) : 0.04;
+            const stroke = this._topoReadable(ln.color || ctx.lineColor, ctx.bg, 3);
+            const dash = Array.isArray(ln.dash) ? ln.dash.join(' ') : (ln.dash || null);
+            const base = {
+                fill: 'none', stroke, 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+                'data-topo-id': ln.id ?? `line-${i}`
+            };
+            if (dash) base['stroke-dasharray'] = dash;
+            if (ln.style === 'thick') {
+                this._topoEl('path', { ...base, d: this._topoPathD(pts), 'stroke-width': String(width * 2.4) }, g);
+            } else if (ln.style === 'double') {
+                const off = Math.max(width, 0.05);
+                [-1, 1].forEach(sign => {
+                    this._topoEl('path', {
+                        ...base, d: this._topoPathD(this._topoOffsetPolyline(pts, sign * off)),
+                        'stroke-width': String(width / 1.6)
+                    }, g);
+                });
+            } else {
+                this._topoEl('path', { ...base, d: this._topoPathD(pts), 'stroke-width': String(width) }, g);
+            }
+        });
+    }
+
+    drawZones(group, zones, ctx) {
+        const g = this._topoEl('g', { class: 'topo-zones' }, group);
+        (zones || []).forEach((z, i) => {
+            if (!z || !Array.isArray(z.points) || !z.points.length) return;
+            const pts = z.points
+                .map(p => Array.isArray(p) ? [Number(p[0]), Number(p[1])] : null)
+                .filter(p => p && p.every(Number.isFinite));
+            if (!pts.length) return;
+            const cs = pts.map(p => p[0]), rs = pts.map(p => p[1]);
+            const minC = Math.min(...cs), maxC = Math.max(...cs);
+            const minR = Math.min(...rs), maxR = Math.max(...rs);
+            const cx = (minC + maxC) / 2, cy = (minR + maxR) / 2;
+            const pad = 0.44; // 半格：区域边框包住其覆盖的格心
+            const fillOpacity = Number.isFinite(Number(z.fill_opacity ?? z.opacity))
+                ? Math.max(0, Math.min(1, Number(z.fill_opacity ?? z.opacity))) : 0.18;
+            const fill = z.fill || ctx.lineColor;
+            const stroke = this._topoReadable(z.stroke || ctx.lineColor, ctx.bg, 3);
+            const sw = String(Number(z.width) > 0 ? Number(z.width) : 0.03);
+            let node;
+            if (z.shape === 'rect') {
+                node = this._topoEl('rect', {
+                    x: minC - pad, y: minR - pad,
+                    width: (maxC - minC) + 2 * pad, height: (maxR - minR) + 2 * pad,
+                    fill, stroke, 'stroke-width': sw, 'fill-opacity': fillOpacity
+                }, g);
+            } else if (z.shape === 'diamond') {
+                const d = `M ${cx} ${minR - pad} L ${maxC + pad} ${cy} L ${cx} ${maxR + pad} L ${minC - pad} ${cy} Z`;
+                node = this._topoEl('path', {
+                    d, fill, stroke, 'stroke-width': sw, 'fill-opacity': fillOpacity
+                }, g);
+            } else {
+                node = this._topoEl('polygon', {
+                    points: pts.map(p => `${p[0]},${p[1]}`).join(' '),
+                    fill, stroke, 'stroke-width': sw, 'fill-opacity': fillOpacity
+                }, g);
+            }
+            node.setAttribute('data-topo-id', z.id ?? `zone-${i}`);
+            if (z.label !== undefined && z.label !== null && z.label !== '') {
+                const under = this._topoComposite(fill, ctx.bg, fillOpacity);
+                const text = this._topoEl('text', {
+                    x: cx, y: cy, 'text-anchor': 'middle', 'dominant-baseline': 'central',
+                    fill: this._topoReadable(ctx.labelColor, under, 4.5),
+                    'font-size': ctx.labelSize, 'data-topo-id': `label-${z.id ?? i}`
+                }, g);
+                text.textContent = String(z.label);
+            }
+        });
+    }
+
+    drawMarkers(group, markers, ctx) {
+        const g = this._topoEl('g', { class: 'topo-markers' }, group);
+        (markers || []).forEach((mk, i) => {
+            if (!mk || !Array.isArray(mk.at) || mk.at.length < 2) return;
+            const x = Number(mk.at[0]), y = Number(mk.at[1]);
+            if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+            const t = this._topoEl('text', {
+                x, y, 'text-anchor': 'middle', 'dominant-baseline': 'central',
+                fill: this._topoReadable(mk.color || ctx.labelColor, ctx.bg, 4.5),
+                'font-size': ctx.markerSize, 'data-topo-id': mk.id ?? `marker-${i}`
+            }, g);
+            t.textContent = mk.glyph || '';
+        });
+    }
+
+    renderTopology(container, topo, visual, layout) {
+        const grid = this._topoGrid(topo);
+        const vis = this._topoVisual(visual);
+        const bg = this._topoBoardBg(layout);
+        const L = layout?.layout || {};
+        const padL = L.viewbox_padding_left ?? 0.444;
+        const padR = L.viewbox_padding_right ?? 0.444;
+        const padT = L.viewbox_padding_top ?? 0.5;
+        const padB = L.viewbox_padding_bottom ?? 0.5;
+        const vbW = (grid.cols - 1) + padL + padR;
+        const vbH = (grid.rows - 1) + padT + padB;
+
+        // 复用旧路径的非 9×10 自适应思路；cellRatio 只影响容器长宽比，
+        // SVG 用户坐标仍是 1 格 = 1 单位，保证棋子/提示/命中换算完全一致。
+        const bw = Math.max(1, grid.cols - 1), bh = Math.max(1, grid.rows - 1);
+        container.style.height = 'min(72vmin, 520px)';
+        container.style.width = `calc(min(72vmin, 520px) * ${((bw * grid.cellRatio) / bh).toFixed(4)})`;
+        container.style.backgroundColor = bg;
+        if (this.style?.setProperty) this.style.setProperty('--board-bg', bg);
+
+        const svg = this._topoEl('svg', {
+            class: 'board-grid', 'data-topology': '1',
+            viewBox: `-${padL} -${padT} ${vbW} ${vbH}`,
+            preserveAspectRatio: 'none'
+        }, container);
+        svg.style.width = '100%';
+        svg.style.height = '100%';
+
+        const ls = vis.labelStyle;
+        const baseLine = layout?.appearance?.line_color || '#5c3a1e';
+        const labelSize = Number(ls.size) > 0 ? Number(ls.size) : 0.5;
+        const ctx = {
+            bg,
+            lineColor: baseLine,
+            gridThickness: layout?.grid?.line_thickness ?? 0.03,
+            labelColor: ls.color || baseLine,
+            labelSize,
+            markerSize: labelSize * 1.1
+        };
+        const drawers = {
+            zones: g => this.drawZones(g, topo.zones, ctx),
+            lines: g => this.drawLines(g, topo.lines, ctx),
+            grid: g => this.drawGrid(g, grid, ctx),
+            markers: g => this.drawMarkers(g, topo.markers, ctx)
+        };
+        const done = new Set();
+        for (const id of vis.layers) {
+            if (id === 'pieces' || done.has(id) || !drawers[id]) continue;
+            done.add(id);
+            drawers[id](this._topoEl('g', { class: `topo-layer-${id}`, 'data-layer': id }, svg));
+        }
+        // pieces 层不在此绘制：renderPieces() 追加 DOM，天然位于 SVG 之后（z 最高）。
+        this.applyUiConfig();
+    }
+
+    // zone 命中：按 zone.points 的格心包围盒判定（含边界），不改变坐标换算。
+    // 供点击/提示读取 zone id；棋盘无 topology 时快速返回 null。
+    _zoneAt(c, r) {
+        const topo = this._activeTopology();
+        if (!topo || !Array.isArray(topo.zones)) return null;
+        for (const z of topo.zones) {
+            if (!z || !Array.isArray(z.points)) continue;
+            let minC = Infinity, maxC = -Infinity, minR = Infinity, maxR = -Infinity;
+            for (const p of z.points) {
+                if (!Array.isArray(p) || p.length < 2) continue;
+                const pc = Number(p[0]), pr = Number(p[1]);
+                if (!Number.isFinite(pc) || !Number.isFinite(pr)) continue;
+                minC = Math.min(minC, pc); maxC = Math.max(maxC, pc);
+                minR = Math.min(minR, pr); maxR = Math.max(maxR, pr);
+            }
+            if (c >= minC && c <= maxC && r >= minR && r <= maxR) return z.id ?? null;
+        }
+        return null;
+    }
+
+    _topoField(piece, field) {
+        if (!piece || !field) return null;
+        if (piece[field] !== undefined && piece[field] !== null) return piece[field];
+        const cp = piece.custom_properties;
+        if (cp && cp[field] !== undefined && cp[field] !== null) return cp[field];
+        return null;
+    }
+
+    // 无 topology 时原样返回 piece.name —— 旧棋种渲染零变化
+    _topoPieceLabel(piece, visual) {
+        if (!this._activeTopology()) return piece.name;
+        const field = visual?.label_style?.sourceField || 'label';
+        const v = this._topoField(piece, field);
+        if (v !== null && v !== undefined && v !== '') return String(v);
+        if (piece.labels && piece.side && piece.labels[piece.side] != null) {
+            return String(piece.labels[piece.side]);
+        }
+        return piece.name != null ? piece.name : '';
+    }
+
+    _topoPieceBadge(piece, visual) {
+        const field = visual?.label_style?.badgeField;
+        if (!field) return null;
+        const v = this._topoField(piece, field);
+        return (v === null || v === undefined || v === '') ? null : String(v);
+    }
+
     renderBoard() {
         const container = this.shadowRoot.getElementById('board-container');
         container.innerHTML = '';
+
+        // V420 §4：新路径优先；version 不匹配由 _activeTopology() 自动回退旧几何路径。
+        const activeTopo = this._activeTopology();
+        if (activeTopo) {
+            this.renderTopology(container, activeTopo, this.configs.board?.visual, this._getBoardLayoutConfig());
+            return;
+        }
 
         const layoutConfig = this._getBoardLayoutConfig();
 
@@ -3992,8 +4378,11 @@ class XiangqiBoard extends HTMLElement {
     _gridMetrics() {
         const layout = this._getBoardLayoutConfig();
         const geometry = this.configs.board?.geometry || {};
-        const width = geometry.width || 9;
-        const height = geometry.height || 10;
+        const topo = this._activeTopology();
+        const grid = topo ? this._topoGrid(topo) : null;
+        // 旧路径仍读 geometry（值不变）；拓扑路径读 grid，保证棋子/提示/SVG 同一坐标系
+        const width = grid ? grid.cols : (geometry.width || 9);
+        const height = grid ? grid.rows : (geometry.height || 10);
         const L = layout.layout || {};
         const padL = L.viewbox_padding_left ?? 0.444;
         const padR = L.viewbox_padding_right ?? 0.444;
@@ -4021,9 +4410,11 @@ class XiangqiBoard extends HTMLElement {
         body.className = 'piece-body';
         el.appendChild(body);
 
+        const topoActive = this._activeTopology();
+        const topoVis = topoActive ? this._topoVisual(this.configs.board?.visual) : null;
         const textSpan = document.createElement('span');
         textSpan.className = 'piece-text';
-        textSpan.textContent = piece.name;
+        textSpan.textContent = this._topoPieceLabel(piece, this.configs.board?.visual);
         body.appendChild(textSpan);
 
         const geometry = this.configs.board?.geometry || {};
@@ -4066,6 +4457,41 @@ class XiangqiBoard extends HTMLElement {
             body.style.borderColor = theme.black_color || '#1a1a1a';
         }
 
+        // V420：棋子正面由 visual.piece_face 决定；P0 只画正面，不解释隐藏/背面。
+        if (topoActive) {
+            const face = topoVis.face;
+            if (face.shape === 'square' || face.shape === 'rect') {
+                body.style.borderRadius = '10%';
+            } else if (face.shape === 'circle' || face.shape === 'disc') {
+                body.style.borderRadius = '50%';
+            }
+            const fs = Number(face.size);
+            if (Number.isFinite(fs) && fs > 0) {
+                const scale = Math.min(1, Math.max(0.3, fs));
+                const mm = this._gridMetrics();
+                el.style.width = `${(100 / mm.vbW) * scale}%`;
+                el.style.height = `${(100 / mm.vbH) * scale}%`;
+            }
+            if (topoVis.labelStyle.font) textSpan.style.fontFamily = topoVis.labelStyle.font;
+            if (topoVis.labelStyle.color) {
+                textSpan.style.color = this._topoReadable(
+                    topoVis.labelStyle.color, this._topoBoardBg(this._getBoardLayoutConfig()), 4.5);
+            }
+            const badgeText = this._topoPieceBadge(piece, this.configs.board?.visual);
+            if (badgeText) {
+                body.style.position = 'relative';
+                const badge = document.createElement('span');
+                badge.className = 'piece-badge';
+                badge.textContent = badgeText;
+                // 徽记与文字/底色双编码：白底深字 + 描边，规避色盲与浅色棋子背景
+                badge.style.cssText = 'position:absolute;right:-8%;bottom:-8%;min-width:1.15em;height:1.15em;'
+                    + 'padding:0 2px;box-sizing:border-box;border-radius:999px;font-size:0.42em;line-height:1.15;'
+                    + 'text-align:center;background:#ffffff;color:#111111;border:1px solid #111111;'
+                    + 'box-shadow:0 1px 2px rgba(0,0,0,.35);pointer-events:none;';
+                body.appendChild(badge);
+            }
+        }
+
         el.style.left = `${leftPct}%`;
         el.style.top = `${topPct}%`;
         el.style.transform = 'translate(-50%, -50%)';
@@ -4080,6 +4506,8 @@ class XiangqiBoard extends HTMLElement {
 
         el.addEventListener('click', (e) => {
             e.stopPropagation();
+            e.zoneId = this._zoneAt(piece.position[0], piece.position[1]);
+            this.lastClickedZoneId = e.zoneId;
             if (this.coordInsertMode) {
                 const [gx, gy] = piece.position;
                 this.onCoordDotClick(gx, gy);
@@ -4238,6 +4666,8 @@ class XiangqiBoard extends HTMLElement {
 
             indicator.addEventListener('click', (e) => {
                 e.stopPropagation();
+                e.zoneId = this._zoneAt(x, y);
+                this.lastClickedZoneId = e.zoneId;
                 if (this.coordInsertMode) {
                     this.onCoordDotClick(x, y);
                     return;
@@ -5875,10 +6305,6 @@ class XiangqiBoard extends HTMLElement {
         const x = e.clientX - rect.left;
         const y = e.clientY - rect.top;
 
-        const geometry = this.configs.board?.geometry || {};
-        const width = geometry.width || 9;
-        const height = geometry.height || 10;
-
         const _m = this._gridMetrics();
         const boardX = (x / rect.width) * 100 / 100 * _m.vbW - _m.padL;
         const boardY = (y / rect.height) * 100 / 100 * _m.vbH - _m.padT;
@@ -5886,9 +6312,14 @@ class XiangqiBoard extends HTMLElement {
         const gridX = Math.round(boardX);
         const gridY = Math.round(boardY);
 
-        if (gridX < 0 || gridX >= width || gridY < 0 || gridY >= height) {
+        if (gridX < 0 || gridX >= _m.width || gridY < 0 || gridY >= _m.height) {
             return [null, null];
         }
+        // V420 §4：zone id 只「附带」在事件/实例上，坐标换算与派发参数保持原样，
+        // 因此五棋种与所有 place/move 流程完全不受影响。
+        const zoneId = this._zoneAt(gridX, gridY);
+        e.zoneId = zoneId;
+        this.lastClickedZoneId = zoneId;
         return [gridX, gridY];
     }
 
@@ -5949,9 +6380,9 @@ class XiangqiBoard extends HTMLElement {
         const svg = this.shadowRoot.querySelector('#board-container svg.board-grid');
         if (!svg) return;
 
-        const geometry = this.configs.board?.geometry || {};
-        const width = geometry.width || 9;
-        const height = geometry.height || 10;
+        const m = this._gridMetrics();
+        const width = m.width;
+        const height = m.height;
 
         const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
         g.setAttribute('id', 'coord-dots-group');

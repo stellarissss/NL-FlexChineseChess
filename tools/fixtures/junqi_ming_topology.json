@@ -1,0 +1,50 @@
+{
+  "_schema": "v4",
+  "meta": {
+    "name": "明棋军棋",
+    "description": "V420 P0 拓扑合法性自测样例：5×12 明棋军棋（铁路/行营/大本营）",
+    "version": "4.2.0"
+  },
+  "board": {
+    "size": [5, 12],
+    "river": {},
+    "regions": {},
+    "appearance": {},
+    "topology": {
+      "version": 1,
+      "grid": {"cols": 5, "rows": 12, "cellRatio": 1.0, "gaps": []},
+      "lines": [
+        {"id": "rail-top", "points": [[0, 1], [4, 1]], "style": "double", "width": 2, "color": "#333", "dash": null},
+        {"id": "rail-mid", "points": [[0, 5], [4, 5]], "style": "thick", "width": 3, "color": "#333", "dash": null},
+        {"id": "road-left", "points": [[0, 2], [0, 4]], "style": "single", "width": 1, "color": "#666", "dash": null}
+      ],
+      "zones": [
+        {"id": "camp-a", "shape": "diamond", "points": [[1, 2], [2, 2], [1, 3], [2, 3]], "fill": "#f3e", "stroke": "#333", "label": null},
+        {"id": "camp-b", "shape": "diamond", "points": [[1, 8], [2, 8], [1, 9], [2, 9]], "fill": "#f3e", "stroke": "#333", "label": null},
+        {"id": "hq-red", "shape": "rect", "points": [[2, 11], [3, 11], [2, 11], [3, 11]], "fill": "#f00", "stroke": "#333", "label": "red-flag"}
+      ],
+      "edges": [
+        {"from": [0, 1], "to": [4, 1], "type": "rail"},
+        {"from": [1, 2], "to": [2, 3], "type": "diag"},
+        {"from": [0, 5], "to": [1, 5], "type": "road"}
+      ],
+      "markers": [
+        {"at": [2, 11], "glyph": "旗", "color": "#c00"}
+      ]
+    },
+    "visual": {
+      "piece_face": {"shape": "circle", "size": 1.0, "front": "solid", "back": "textured"},
+      "label_style": {"sourceField": "label", "font": "serif", "size": 0.5, "color": "#000", "badgeField": null},
+      "layers": ["zones", "lines", "grid", "markers", "pieces"],
+      "visibility": {"hidden_roles": [], "per_side": {}, "reveal_events": []},
+      "phases": []
+    }
+  },
+  "ai": {"difficulty": "medium", "human_side": "red", "levels": {}, "personality": {}},
+  "defs": {},
+  "pieces": {"infantry": {"labels": {"red": "兵", "black": "卒"}, "value": 1, "moves": []}},
+  "setup": {"pieces": []},
+  "turn": {"order": ["red", "black"], "first": "red", "action_points": 1},
+  "goal": {"win": [{"id": "flag", "when": false}], "lose": [], "draw": []},
+  "effects": []
+}

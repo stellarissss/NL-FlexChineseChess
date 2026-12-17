@@ -1008,6 +1008,14 @@ class RulesEngine(GameEngine):
             geometry["palace"] = palace
         appearance = board_sec.get("appearance") if isinstance(board_sec.get("appearance"), dict) else {}
         out: Dict[str, Any] = {"board": {"geometry": geometry, "appearance": appearance}}
+        # V420 §3：声明式棋盘拓扑/视觉是一等原语，从 game.json.board 全量透传。
+        # 前端 renderTopology() 读 configs.board.topology / visual；二者不参与编译，
+        # 故直接取原始 game.json（SSOT），深拷贝避免派生链反向污染源文件。
+        game_board = (self.game or {}).get("board") if isinstance(self.game, dict) else {}
+        for key in ("topology", "visual"):
+            val = game_board.get(key) if isinstance(game_board, dict) else None
+            if val is not None:
+                out["board"][key] = copy.deepcopy(val)
         for side in self.sides:
             pieces = {}
             for ptype, pdef in self.rules.pieces.items():

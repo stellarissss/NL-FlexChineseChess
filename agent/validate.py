@@ -228,6 +228,36 @@ def check_manifest(build: Build, game_id: str) -> List[str]:
     return warns
 
 
+def check_topology(build: Build, game_id: str) -> tuple:
+    """V420 §7：game.json 的声明式棋盘拓扑/视觉合法性。
+
+    返回 (errors, warnings)。委托 core.topology 的纯校验器（与 selftest 共用同一
+    真源），从 build 读 game.json + manifest.json。无 topology/visual 的旧棋种
+    直接放行，保证零回归。
+    """
+    from core.topology import check_board_topology
+    gdir = build.root / "games" / game_id
+    gp = gdir / "game.json"
+    if not gp.exists():
+        return [], []
+    try:
+        game = json.loads(gp.read_text(encoding="utf-8"))
+    except Exception as e:
+        return [f"game.json 解析失败（无法校验拓扑）: {e}"], []
+    manifest = None
+    mp = gdir / "manifest.json"
+    if mp.exists():
+        try:
+            manifest = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:
+            manifest = None
+    try:
+        errors, warnings = check_board_topology(game, manifest)
+    except Exception as e:
+        return [f"拓扑校验异常: {e}"], []
+    return list(errors), list(warnings)
+
+
 def _check_unknown_keys(board: Dict[str, Any]) -> List[str]:
     errs: List[str] = []
     app = board.get("appearance") or {}
@@ -664,6 +694,9 @@ async def run_validation(build: Build, game_id: str, deep: bool = True,
     warnings += _v3.get("warnings") or []
     errors += check_piece_definitions(build, game_id)
     errors += check_rules_contract(build, game_id)
+    _topo_errs, _topo_warns = check_topology(build, game_id)
+    errors += _topo_errs
+    warnings += _topo_warns
     warnings += check_manifest(build, game_id)
     if not errors:
         eng = await asyncio.to_thread(check_engine, build, game_id)

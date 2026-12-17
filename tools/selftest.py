@@ -890,6 +890,20 @@ def main() -> int:
                     errors.append(f"棋子 {p.get('id')} 坐标越界: {pos}")
                     break
 
+    # ── V420 §7：声明式棋盘拓扑/视觉合法性校验 ──
+    # 与 agent.validate.check_topology 共用 core.topology 纯校验器；旧棋种没有
+    # topology/visual 分区时直接放行（返回空），保证五棋种快照零回归。
+    try:
+        from core.topology import check_board_topology as _chk_topo
+        _tgp = gdir / "game.json"
+        if _tgp.exists():
+            _tg = json.loads(_tgp.read_text(encoding="utf-8"))
+            _te, _tw = _chk_topo(_tg, manifest)
+            errors.extend(_te)
+            warnings.extend(_tw)
+    except Exception as e:
+        errors.append(f"拓扑校验失败: {e}")
+
     # ── 开局硬校验（ENG-P0-022）：没有任何合法动作 / 开局即终局 / goal 里的语义错误 ──
     # 四条都跑（不互相短路）：C2 黑白棋草稿里「开局无动作」和「开局即终局」同时成立，
     # 两条都报出来，Agent 才看得见根因（落点表达式 ray pass=false）而不只盯着 goal 改。
