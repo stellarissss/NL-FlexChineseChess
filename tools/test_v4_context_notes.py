@@ -836,143 +836,123 @@ def t_gc_protects_baseline():
 
 
 def t_loop_guard():
-    """ENG-P0-030（V4.1 反调用循环）：LoopGuard 纯状态机 + 分发链路单测。
+    """V4.3.0 反循环精确闸（契约 §4.4）：唯一硬闸 = 同 key 连续 200 次。
 
-    覆盖：阈值常量 / soft=24 出 notice 不拦 / hard=50 只拦只读且返回 blocked JSON /
-    推进类工具永不被拦且 on_progress 解除 hard / dup 第 3 次短路回缓存 + epoch 隔离 /
-    不同参数与不同工具不误判 / eval_rule 跳过 dup 但仍计连续 / 缓存与计数有界 /
-    note_step + abort / note_no_tool / snapshot 字段 /
-    EvalRuleGovernor.observe_other 对只读不清零（收紧）/ 运行时链路与 ok=false 留痕。
+    覆盖：新常量口径（旧软/硬/stale/no-tool/短阈值全部停用为 0）/ 只读 52 次不截停 /
+    同 key 第 4 次起缓存+notice 不 abort / 同 key 199 不 abort、200 abort /
+    不同参数·写工具·推进即清零 / 写类工具永不被拦 / no-op 方法惰性 /
+    缓存有界 FIFO / snapshot 新字段 / EvalRuleGovernor 旧语义不变 /
+    运行时链路与 worker 独立 guard。
     """
     import agent.runtime as rt
     from agent.runtime import EvalRuleGovernor, LoopGuard
 
+    # 0) 常量口径：新精确闸常量 + 旧截停常量停用为 0 + 已删符号不存在
     check("loop.constants_sane",
-          rt.LOOP_READONLY_SOFT == 24 and rt.LOOP_READONLY_HARD == 50
-          and rt.LOOP_DUP_LIMIT == 3 and rt.LOOP_ABORT_AFTER_BLOCKS == 4
-          and rt.LOOP_NO_TOOL_LIMIT == 3
-          and rt.LOOP_READONLY_SOFT < rt.LOOP_READONLY_HARD,
-          (rt.LOOP_READONLY_SOFT, rt.LOOP_READONLY_HARD, rt.LOOP_DUP_LIMIT))
+          rt.LOOP_DUP_LIMIT_HIGH == 200 and rt.LOOP_DUP_NOTICE_FROM == 4
+          and rt.LOOP_DUP_LIMIT == 4
+          and rt.LOOP_READONLY_SOFT == 0 and rt.LOOP_READONLY_HARD == 0
+          and rt.LOOP_NO_TOOL_LIMIT == 0 and rt.LOOP_FAIL_REPEAT == 0
+          and rt.LOOP_STALE_SOFT == 0 and rt.LOOP_STALE_ABORT == 0
+          and rt.LOOP_ABORT_AFTER_BLOCKS == 0
+          and not hasattr(rt, "LOOP_HARD_USER_MSG")
+          and not hasattr(rt, "LOOP_SOFT_USER_MSG"),
+          (rt.LOOP_DUP_LIMIT_HIGH, rt.LOOP_DUP_NOTICE_FROM, rt.LOOP_DUP_LIMIT))
 
     OK = json.dumps({"ok": True, "content": "file body", "lines": 320})
 
-    # 1) soft=24：前 23 次无 notice，第 24 次附带 notice —— 但**从不拦截**
+    # 1) V4.3.0：52 次只读（不同参数）不再被软/硬闸截停，全部放行、不 abort
     g = LoopGuard()
-    results = []
     blocked_any = False
-    for i in range(rt.LOOP_READONLY_SOFT):
+    for i in range(52):
         a = {"path": f"games/xiangqi/f{i}.json"}
         if g.before("read_file", a) is not None:
             blocked_any = True
-        results.append(g.after("read_file", a, OK))
-    p23, p24 = json.loads(results[-2]), json.loads(results[-1])
-    check("loop.soft_no_notice_before_threshold", "notice" not in p23, p23)
-    check("loop.soft_notice_at_24_not_blocked",
-          blocked_any is False and p24.get("ok") is True and "notice" in p24
-          and "24" in p24["notice"] and "validate()/finish()" in p24["notice"]
-          and g.readonly_streak == 24 and g.soft_notices == 1
-          and g.hard_blocked == 0 and g.dup_blocked == 0,
-          (blocked_any, p24.get("notice"), g.soft_notices))
-    check("loop.soft_plain_text_notice_appended",
-          "notice" not in json.loads(results[0]))
+        g.after("read_file", a, OK)
+    check("loop.readonly_52_not_blocked",
+          blocked_any is False and g.aborted is False
+          and g.hard_active() is False and g.soft_notices == 0
+          and g.hard_blocked == 0 and g.readonly_total == 52
+          and g.dup_streak_max == 1,
+          (blocked_any, g.readonly_total, g.dup_streak_max))
+    # 保留的 no-op 方法：恒惰性，不中止、不产提示
+    check("loop.noop_methods_inert",
+          g.take_stale_notice() == "" and g.note_no_tool(False) is False
+          and g.note_step(all_readonly=True) == 0 and g.aborted is False,
+          (g.take_stale_notice(), g.aborted))
 
-    # 纯文本只读结果（read_file 正文）：soft 后追加一行标记，不改原文主体
-    g_txt = LoopGuard()
-    for i in range(rt.LOOP_READONLY_SOFT - 1):
-        g_txt.before("read_file", {"path": f"t{i}"})
-        g_txt.after("read_file", {"path": f"t{i}"}, "LINE1\nLINE2")
-    g_txt.before("read_file", {"path": "t-last"})
-    txt_out = g_txt.after("read_file", {"path": "t-last"}, "LINE1\nLINE2")
-    check("loop.soft_notice_on_plain_text",
-          txt_out.startswith("LINE1\nLINE2") and "[loop_guard]" in txt_out,
-          txt_out[:120])
-
-    # 2) hard=50：前 50 次仍放行；第 51 次起软禁用（短 JSON，不再 dispatch）
-    g2 = LoopGuard()
-    none_blocked = True
-    for i in range(rt.LOOP_READONLY_HARD):
-        a = {"path": f"h{i}.json"}
-        if g2.before("read_file", a) is not None:
-            none_blocked = False
-        g2.after("read_file", a, OK)
-    check("loop.hard_first_50_pass",
-          none_blocked is True and g2.readonly_streak == 50 and g2.hard_active(),
-          (none_blocked, g2.readonly_streak))
-    blocked = g2.before("read_file", {"path": "h50.json"})
-    jb = json.loads(blocked) if blocked else {}
-    check("loop.hard_block_response",
-          jb.get("ok") is False and jb.get("blocked") is True
-          and jb.get("loop_guard") is True
-          and "只读探索已达上限" in str(jb.get("error"))
-          and "连续 51 次未推进" in str(jb.get("error"))
-          and "validate()/finish()" in str(jb.get("error")),
-          jb)
-    check("loop.hard_counts_blocked",
-          g2.hard_blocked == 1 and g2.readonly_streak == 51
-          and g2.readonly_max_streak == 51,
-          (g2.hard_blocked, g2.readonly_streak, g2.readonly_max_streak))
-    # hard 下**所有**只读工具一律被拦（不只 eval_rule）
-    check("loop.hard_blocks_every_readonly_tool",
-          all(g2.before(n, {"path": "p", "goal": "g"}) is not None
-              for n in rt.READ_ONLY_TOOLS),
-          sorted(rt.READ_ONLY_TOOLS))
-    # 推进类工具**永不被拦**（不死锁）
-    prog_tools = ("write_file", "edit_file", "delete_file", "patch_rules",
-                  "patch_config", "register_plugin", "compile_rules",
-                  "validate", "finish", "spawn_workers", "report")
-    check("loop.progress_tools_never_blocked",
-          all(g2.before(n, {"path": "p"}) is None for n in prog_tools), prog_tools)
-    # on_progress：清零连续计数、epoch++、解除 hard
-    g2.on_progress("write_file")
-    check("loop.on_progress_lifts_hard",
-          g2.hard_active() is False and g2.readonly_streak == 0 and g2.epoch == 1
-          and g2.before("read_file", {"path": "h-after.json"}) is None,
-          (g2.hard_active(), g2.readonly_streak, g2.epoch))
-
-    # 3) dup：同一 (工具 + 规范化参数) 第 3 次起直接回缓存结果
+    # 2) 同 key 第 1-3 次放行；第 4 次起缓存 + notice（不 abort、不阻断）
     g3 = LoopGuard()
     args = {"path": "games/xiangqi/game.json", "start": 1, "end": 40}
     r1 = json.dumps({"ok": True, "value": 42})
-    b1 = g3.before("read_file", args)
-    g3.after("read_file", args, r1)
-    b2 = g3.before("read_file", args)
-    g3.after("read_file", args, r1)
-    b3 = g3.before("read_file", args)
-    j3 = json.loads(b3) if b3 else {}
-    check("loop.dup_third_short_circuit",
-          b1 is None and b2 is None and j3.get("duplicate") is True
-          and j3.get("value") == 42 and j3.get("ok") is True
-          and "请勿重复读取" in str(j3.get("notice"))
-          and g3.dup_blocked == 1, j3)
-    # 参数顺序无关（键序不同 = 同一调用）
+    before_vals = []
+    for _ in range(4):
+        before_vals.append(g3.before("read_file", args))
+        g3.after("read_file", args, r1)
+    check("loop.dup_first_three_pass",
+          all(v is None for v in before_vals[:3]), before_vals[:3])
+    j4 = json.loads(before_vals[3]) if before_vals[3] else {}
+    check("loop.dup_fourth_cached_not_abort",
+          j4.get("duplicate") is True and j4.get("loop_guard") is True
+          and j4.get("value") == 42 and j4.get("ok") is True
+          and g3.dup_blocked == 1 and g3.aborted is False
+          and "换参数" in str(j4.get("notice")),
+          (j4, g3.dup_blocked, g3.aborted))
+    # 参数顺序无关（键序不同 = 同一调用，第 4 次起命中缓存短路）
     g3b = LoopGuard()
-    g3b.before("read_file", {"path": "a.json", "start": 1})
-    g3b.after("read_file", {"path": "a.json", "start": 1}, r1)
-    g3b.before("read_file", {"start": 1, "path": "a.json"})
-    g3b.after("read_file", {"start": 1, "path": "a.json"}, r1)
+    for a in ({"path": "a.json", "start": 1}, {"start": 1, "path": "a.json"},
+              {"path": "a.json", "start": 1}):
+        g3b.before("read_file", a)
+        g3b.after("read_file", a, r1)
     check("loop.dup_key_is_key_order_free",
-          g3b.before("read_file", {"path": "a.json", "start": 1}) is not None
+          g3b.before("read_file", {"start": 1, "path": "a.json"}) is not None
           and g3b.dup_blocked == 1, g3b.dup_blocked)
     # 不同参数 / 不同工具不误判
     check("loop.dup_different_args_ok",
           g3.before("read_file", {"path": "games/xiangqi/other.json"}) is None)
     check("loop.dup_different_tool_ok",
           g3.before("grep", dict(args)) is None)
-    # epoch 变化后重新计（合法重读不受影响）
+    # 推进动作清零计数
     g3.on_progress("patch_rules")
     check("loop.dup_reset_by_progress",
           g3.before("read_file", args) is None and g3.epoch == 1, g3.epoch)
 
-    # eval_rule 的 dup 交给 EvalRuleGovernor（这里跳过，但仍计入连续只读）
+    # 3) 唯一硬闸：同 key 199 次不 abort、第 200 次 abort
+    gh = LoopGuard()
+    for _ in range(199):
+        gh.before("read_file", {"path": "same.json"})
+    check("loop.dup_199_not_aborted",
+          gh.aborted is False and gh.should_abort() is False
+          and gh.dup_streak_max == 199 and gh.dup_blocked == 196,
+          (gh.aborted, gh.dup_streak_max, gh.dup_blocked))
+    j200 = gh.before("read_file", {"path": "same.json"})
+    jb = json.loads(j200) if j200 else {}
+    check("loop.dup_200_aborts",
+          gh.aborted is True and gh.should_abort() is True and gh.abort_check() is True
+          and jb.get("blocked") is True and jb.get("loop_guard") is True
+          and "判定为卡死循环" in str(jb.get("error"))
+          and "本轮改动未发布" in str(jb.get("error")),
+          (gh.aborted, jb))
+
+    # 4) 写类 / 检查类工具永不被拦（自由度契约，不死锁）
+    prog_tools = ("write_file", "edit_file", "delete_file", "patch_rules",
+                  "patch_config", "register_plugin", "compile_rules",
+                  "validate", "finish", "spawn_workers", "report")
+    gw = LoopGuard()
+    check("loop.progress_tools_never_blocked",
+          all(gw.before(n, {"path": "p"}) is None for n in prog_tools)
+          and gw.aborted is False, prog_tools)
+
+    # eval_rule：V4.3.0 走统一只读精确闸（第 4 次起缓存短路，无单独软禁令）
     g4 = LoopGuard()
     same = {"expr": {"len": {"var": "pieces"}}}
-    eval_ok = all(g4.before("eval_rule", same) is None for _ in range(6))
-    check("loop.eval_rule_dup_skipped_but_counted",
-          eval_ok is True and g4.readonly_streak == 6 and g4.dup_blocked == 0
-          and g4.readonly_total == 6,
-          (eval_ok, g4.readonly_streak, g4.dup_blocked))
+    ev = [g4.before("eval_rule", same) for _ in range(5)]
+    check("loop.eval_rule_dup_counted",
+          all(v is None for v in ev[:3]) and ev[3] is not None
+          and g4.dup_blocked >= 1 and g4.aborted is False,
+          (ev[3], g4.dup_blocked, g4.aborted))
 
-    # 4) 缓存与计数有界（不无限占内存）
+    # 5) 缓存与计数有界（不无限占内存）
     g5 = LoopGuard()
     for i in range(150):
         a = {"path": f"c{i}"}
@@ -990,63 +970,40 @@ def t_loop_guard():
     g5b.after("read_file", {"path": "big"}, "y" * (rt.LOOP_CACHE_MAX_BYTES + 1))
     check("loop.oversize_result_not_cached", len(g5b._cache) == 0, len(g5b._cache))
 
-    # 5) note_step / abort：只有「已进 hard + 整步只读」才计步
-    g6 = LoopGuard()
-    for _ in range(10):
-        g6.note_step(all_readonly=True, progressed=False)
-    check("loop.steps_not_counted_before_hard",
-          g6.blocked_steps == 0 and g6.aborted is False, g6.blocked_steps)
-    for i in range(rt.LOOP_READONLY_HARD + 1):
-        g6.before("read_file", {"path": f"s{i}"})
-    for _ in range(rt.LOOP_ABORT_AFTER_BLOCKS - 1):
-        g6.note_step(all_readonly=True, progressed=False)
-    check("loop.abort_not_before_4_steps",
-          g6.blocked_steps == rt.LOOP_ABORT_AFTER_BLOCKS - 1
-          and g6.aborted is False, (g6.blocked_steps, g6.aborted))
-    g6.note_step(all_readonly=True, progressed=False)
-    check("loop.abort_after_4_blocked_steps",
-          g6.aborted is True and g6.should_abort() is True and g6.abort_check() is True
-          and "检测到只读调用循环，已自动截停" in g6.abort_reason
-          and "本轮改动未发布，当前版本保持不变" in g6.abort_reason,
-          g6.abort_reason)
-    # 有推进动作的回合把连续 blocked_steps 清零（防误报）
-    g7 = LoopGuard()
-    for i in range(rt.LOOP_READONLY_HARD + 1):
-        g7.before("read_file", {"path": f"u{i}"})
-    for _ in range(rt.LOOP_ABORT_AFTER_BLOCKS - 1):
-        g7.note_step(all_readonly=True, progressed=False)
-    g7.note_step(all_readonly=False, progressed=True)
-    check("loop.progress_step_resets_blocked_steps",
-          g7.blocked_steps == 0 and g7.aborted is False, g7.blocked_steps)
-
-    # 6) note_no_tool：3 轮无工具；validation ok 时旧行为（不计数、不中止）
+    # 6) note_no_tool / note_step：保留为 no-op，恒不中止（no-tool=3 / 步级只读已删）
     g8 = LoopGuard()
-    check("loop.no_tool_counts",
-          g8.note_no_tool(False) is False and g8.no_tool_streak == 1,
-          g8.no_tool_streak)
-    g8.note_no_tool(False)
-    third = g8.note_no_tool(False)
-    check("loop.no_tool_three_aborts",
-          third is True and g8.aborted is True
-          and "模型连续多轮未调用工具，已中止（无进展循环）" in g8.abort_reason,
-          g8.abort_reason)
+    no_tool_rets = [g8.note_no_tool(False) for _ in range(8)]
+    check("loop.no_tool_never_aborts",
+          all(r is False for r in no_tool_rets)
+          and g8.aborted is False and g8.no_tool_streak == 8,
+          (no_tool_rets, g8.aborted, g8.no_tool_streak))
     g9 = LoopGuard()
-    check("loop.no_tool_validation_ok_keeps_old_behavior",
+    check("loop.no_tool_validation_ok_no_streak",
           g9.note_no_tool(True) is False and g9.no_tool_streak == 0
           and g9.aborted is False, (g9.no_tool_streak, g9.aborted))
-    # note_step（有工具调用的回合）把无工具连续计数清零
     g9.note_no_tool(False)
-    g9.note_step(all_readonly=True, progressed=False)
-    check("loop.note_step_resets_no_tool_streak", g9.no_tool_streak == 0,
-          g9.no_tool_streak)
+    check("loop.note_step_is_noop",
+          g9.note_step(all_readonly=True, progressed=False) == 0
+          and g9.no_tool_streak == 1 and g9.aborted is False,
+          (g9.no_tool_streak, g9.aborted))
 
+    # 7) snapshot：旧可观测字段全保留 + V4.3.0 三技能字段与精确闸字段
     need = {"readonly_streak", "readonly_max_streak", "readonly_total",
             "dup_blocked", "hard_blocked", "soft_notices", "blocked_steps",
-            "aborted", "abort_reason", "no_tool_streak"}
-    check("loop.snapshot_fields", need <= set(LoopGuard().snapshot()),
-          sorted(LoopGuard().snapshot()))
+            "aborted", "abort_reason", "no_tool_streak",
+            "skills_index_lines", "skills_total", "evolve_last_op",
+            "loop_dup_limit_high", "dup_streak_max"}
+    snap0 = LoopGuard().snapshot()
+    check("loop.snapshot_fields", need <= set(snap0), sorted(snap0))
+    check("loop.snapshot_new_field_values",
+          snap0.get("loop_dup_limit_high") == 200
+          and isinstance(snap0.get("dup_streak_max"), int)
+          and isinstance(snap0.get("skills_index_lines"), int)
+          and isinstance(snap0.get("skills_total"), int)
+          and isinstance(snap0.get("evolve_last_op"), str),
+          snap0)
 
-    # 7) EvalRuleGovernor.observe_other 收紧：只读穿插不清零 eval 连续计数
+    # 8) EvalRuleGovernor.observe_other 旧语义不变：只读穿插不清零，写进展清零
     eg = EvalRuleGovernor()
     for i in range(3):
         eg.before({"expr": {"var": f"v{i}"}})
@@ -1060,8 +1017,10 @@ def t_loop_guard():
     check("loop.observe_other_progress_resets_eval_streak",
           eg.streak == 0 and eg.total == 3, (eg.streak, eg.total))
 
-    # 8) 运行时链路：_run_tool → _guarded_dispatch（hard 拦下不再 dispatch、留痕 ok=false）
+    # 9) 运行时链路：_run_tool → _guarded_dispatch（注入低阈 guard 验同一条代码路径；
+    #    200 的边界值本身已在上面 dup_199/dup_200 验证）。写工具在 abort 后仍不拦。
     ar = rt.AgentRuntime()
+    ar._loop_guard = LoopGuard(dup_limit_high=5)
     dispatched = []
 
     async def fake_dispatch(ctx, name, args):
@@ -1072,35 +1031,29 @@ def t_loop_guard():
     rt.dispatch = fake_dispatch
     try:
         async def _pump():
-            for i in range(rt.LOOP_READONLY_HARD):
+            for i in range(4):
                 await ar._run_tool(None, {"id": f"c{i}", "name": "read_file",
-                                          "args": {"path": f"p{i}.json"}})
+                                          "args": {"path": "same.json"}})
+            aborted_before = ar._loop_guard.aborted
             blocked = await ar._run_tool(None, {"id": "cX", "name": "read_file",
-                                                "args": {"path": "pX.json"}})
+                                                "args": {"path": "same.json"}})
             wrote = await ar._run_tool(None, {"id": "cW", "name": "write_file",
                                               "args": {"path": "pW.json"}})
-            again = await ar._run_tool(None, {"id": "cY", "name": "read_file",
-                                              "args": {"path": "pY.json"}})
-            return blocked, wrote, again
+            return aborted_before, blocked, wrote
 
-        blocked, wrote, again = asyncio.run(_pump())
+        aborted_before, blocked, wrote = asyncio.run(_pump())
     finally:
         rt.dispatch = orig_disp
     jbk = json.loads(blocked) if blocked else {}
-    check("loop.runtime_hard_block_skips_dispatch",
-          jbk.get("blocked") is True and jbk.get("loop_guard") is True
-          and dispatched.count("read_file") == rt.LOOP_READONLY_HARD + 1
-          and wrote == "ok" and again == "ok",
-          (jbk, dispatched.count("read_file"), wrote, again))
-    check("loop.runtime_blocked_logged_ok_false",
-          any(t["n"] == "read_file" and t["ok"] is False for t in ar.tool_log[-3:]),
-          ar.tool_log[-3:])
-    check("loop.runtime_progress_lifts_hard",
-          ar._loop_guard.hard_active() is False
-          and ar._loop_guard.readonly_streak == 1 and ar._loop_guard.epoch == 1,
-          (ar._loop_guard.readonly_streak, ar._loop_guard.epoch))
+    check("loop.runtime_exact_gate_aborts",
+          aborted_before is False and jbk.get("blocked") is True
+          and jbk.get("loop_guard") is True
+          and "判定为卡死循环" in str(jbk.get("error"))
+          and dispatched.count("read_file") == 3  # 前 3 次真 dispatch，第 4 次起缓存短路
+          and wrote == "ok",
+          (aborted_before, jbk, dispatched.count("read_file"), wrote))
 
-    # 9) worker 不共享主理人 guard（4 个并发 worker 会互相累加误伤）
+    # 10) worker 不共享主理人 guard（4 个并发 worker 会互相累加误伤）
     ar2 = rt.AgentRuntime()
     tmp_w = Path(tempfile.mkdtemp(prefix="loop-worker-"))
     (tmp_w / "games/xiangqi").mkdir(parents=True)
@@ -1139,14 +1092,16 @@ def t_loop_guard():
 
 
 def t_loop_guard_main_loop():
-    """ENG-P0-030 主循环级（fake_chat 驱动 _run，与既有 fake_chat 测试同写法）。
+    """V4.3.0 主循环级（fake_chat 驱动 _run，与既有 fake_chat 测试同写法）。
 
-    ① 只读循环 → 4 步内自动截停：state=error、未发布、loop_guard.aborted；
-    ② 连续只读 10 次后 write→validate→finish 正常完成（**不误报**）；
-    ③ 连续 3 轮无工具调用 → 中止 error 且不发布；
-    ④ 无工具 + validation ok → 仍按旧行为自动交付。
+    ① 同 key 完全重复调用（注入低阈 guard）→ 精确闸截停：state=error、未发布；
+    ② 连续只读 10 次（不同参数）+ write→validate→finish 正常完成（**不误报**）；
+    ③ 连续多轮无工具调用 → 不再截停（no-tool=3 已删），预算内不发布、记 error；
+    ④ 无工具 + validation ok → 仍自动交付；
+    ⑤ persist → loop_guard 快照含 V4.3.0 新字段（recent_jobs 摘要仍只留旧字段）。
     """
     import agent.runtime as rt
+    from agent.runtime import LoopGuard
     from agent.workspace import Build, _hash_tree
 
     tmp = Path(tempfile.mkdtemp(prefix="loop-guard-"))
@@ -1165,21 +1120,17 @@ def t_loop_guard_main_loop():
             return {"name": "无限制象棋", "width": 9, "height": 10,
                     "interaction": "move", "games": [{"id": "xiangqi"}]}
 
-    def _run_job(script_fn, max_steps=None):
-        counters = {"publish": 0, "validate": 0, "dispatch": 0,
-                    "soft_hint": 0, "hard_hint": 0}
+    def _run_job(script_fn, max_steps=None, dup_limit=None):
+        counters = {"publish": 0, "validate": 0, "dispatch": 0, "hint": 0}
         orig = (rt.create_build, rt.AgentRuntime._chat, rt.run_validation,
                 rt.AgentRuntime._publish, rt.dispatch, rt.MAX_ORCH_STEPS)
         step_no = {"i": 0}
 
         async def fake_chat(self, messages, who, first=False):
-            # 记录主循环向 messages 注入的收敛提示条数（防止每步都追加撑大上下文）
-            counters["soft_hint"] = sum(
+            # V4.3.0：软/硬收敛提示常量已删；只统计预算护栏提示条数（有界、不随步累加）
+            counters["hint"] = sum(
                 1 for m in messages if m.get("role") == "user"
-                and str(m.get("content") or "").startswith("你已连续"))
-            counters["hard_hint"] = sum(
-                1 for m in messages if m.get("role") == "user"
-                and m.get("content") == rt.LOOP_HARD_USER_MSG)
+                and str(m.get("content") or "").startswith("停止继续探索"))
             i = step_no["i"]
             step_no["i"] += 1
             return script_fn(i)
@@ -1206,6 +1157,9 @@ def t_loop_guard_main_loop():
         if max_steps:
             rt.MAX_ORCH_STEPS = max_steps
         ar = rt.AgentRuntime()
+        # 注入低阈 guard 验主循环 abort 路径（200 边界已在 t_loop_guard 验证）
+        if dup_limit is not None:
+            ar._loop_guard = LoopGuard(dup_limit_high=dup_limit)
         ar.started_at = time.time()
         ar.deadline = time.time() + 100
         try:
@@ -1215,39 +1169,33 @@ def t_loop_guard_main_loop():
              rt.AgentRuntime._publish, rt.dispatch, rt.MAX_ORCH_STEPS) = orig
         return ar, counters
 
-    # ① 只读循环：50 次后硬拦，4 步内截停
-    def script_readonly(i):
+    # ① 同 key 完全重复调用：注入阈值 6 → 第 6 次 abort（不再有 50 次只读软/硬截停）
+    def script_same_read(i):
         return {"content": "", "tool_calls": [
             {"id": f"r{i}",
              "function": {"name": "read_file",
-                          "arguments": json.dumps({"path": f"games/xiangqi/r{i}.json"})}}]}
+                          "arguments": json.dumps({"path": "games/xiangqi/same.json"})}}]}
 
-    ar, counters = _run_job(script_readonly)
+    ar, counters = _run_job(script_same_read, dup_limit=6)
     lg = ar._loop_guard
     err = ar.error or ""
-    check("loopjob.readonly_loop_aborted",
-          ar.state == "error" and lg.aborted is True,
+    check("loopjob.repeat_read_aborted",
+          ar.state == "error" and lg.aborted is True and lg.should_abort() is True,
           (ar.state, lg.aborted, ar.steps))
-    check("loopjob.readonly_loop_error_text",
-          "检测到只读调用循环，已自动截停" in err and "未推进" in err
-          and "本轮改动未发布，当前版本保持不变" in err, err)
-    check("loopjob.readonly_loop_not_published",
+    check("loopjob.repeat_read_error_text",
+          "判定为卡死循环" in err and "未发布" in err, err)
+    check("loopjob.repeat_read_not_published",
           counters["publish"] == 0 and counters["validate"] == 0, counters)
-    check("loopjob.readonly_loop_steps_bounded",
-          rt.LOOP_READONLY_HARD <= ar.steps
-          <= rt.LOOP_READONLY_HARD + rt.LOOP_ABORT_AFTER_BLOCKS
-          and lg.blocked_steps >= rt.LOOP_ABORT_AFTER_BLOCKS
-          and lg.hard_blocked >= 1 and lg.readonly_total == ar.steps,
-          (ar.steps, lg.blocked_steps, lg.hard_blocked, lg.readonly_total))
-    check("loopjob.readonly_loop_warn_emitted",
-          any(e.get("kind") == "warn" and "只读" in str(e.get("text")) for e in ar.events),
+    check("loopjob.repeat_read_steps_bounded",
+          ar.steps == 6 and lg.dup_streak_max == 6 and lg.readonly_total == 6,
+          (ar.steps, lg.dup_streak_max, lg.readonly_total))
+    check("loopjob.loop_guard_warn_emitted",
+          any(e.get("kind") == "warn" and "截停" in str(e.get("text")) for e in ar.events),
           [e.get("text") for e in ar.events[-4:]])
-    check("loopjob.converge_hints_injected_but_capped",
-          1 <= counters["soft_hint"] <= rt.LOOP_HINT_MAX
-          and 1 <= counters["hard_hint"] <= rt.LOOP_HINT_MAX,
-          (counters["soft_hint"], counters["hard_hint"]))
+    check("loopjob.converge_hints_bounded",
+          0 <= counters["hint"] <= 2, counters["hint"])
 
-    # ② 不误报：连续只读 10 次 → write → validate → finish 正常完成
+    # ② 不误报：连续只读 10 次（不同参数）→ write → validate → finish 正常完成
     def script_normal(i):
         if i < 10:
             return {"content": "", "tool_calls": [
@@ -1272,31 +1220,30 @@ def t_loop_guard_main_loop():
           ar2.state == "done" and lg2.aborted is False and (ar2.error or "") == "",
           (ar2.state, ar2.error, lg2.aborted))
     check("loopjob.normal_flow_stats_clean",
-          lg2.readonly_max_streak == 10 and lg2.soft_notices == 0
+          lg2.readonly_max_streak == 1 and lg2.soft_notices == 0
           and lg2.hard_blocked == 0 and lg2.dup_blocked == 0
           and lg2.readonly_streak == 0 and lg2.epoch >= 2,
           lg2.snapshot())
     check("loopjob.normal_flow_progress_tools_ran",
           counters2["dispatch"] >= 13, counters2)
 
-    # ③ 连续 3 轮无工具调用 → 中止 error 且不发布
+    # ③ 连续 3+ 轮无工具调用 → 不再截停（no-tool=3 已删）：预算内不发布、记 error
     def script_no_tool(i):
         return {"content": "我再想想…", "tool_calls": []}
 
-    ar3, counters3 = _run_job(script_no_tool)
+    ar3, counters3 = _run_job(script_no_tool, max_steps=6)
     lg3 = ar3._loop_guard
-    check("loopjob.no_tool_aborted",
-          ar3.state == "error" and lg3.aborted is True
-          and lg3.no_tool_streak == rt.LOOP_NO_TOOL_LIMIT
-          and ar3.steps == rt.LOOP_NO_TOOL_LIMIT,
-          (ar3.state, lg3.no_tool_streak, ar3.steps))
+    check("loopjob.no_tool_not_aborted",
+          ar3.state == "error" and lg3.aborted is False
+          and "步数用尽" in (ar3.error or ""),
+          (ar3.state, lg3.aborted, lg3.no_tool_streak, ar3.error))
     check("loopjob.no_tool_error_text",
-          "模型连续多轮未调用工具，已中止（无进展循环）" in (ar3.error or "")
-          and "未发布" in (ar3.error or ""), ar3.error)
+          "本轮改动未发布" in (ar3.error or "")
+          and "检测到完全重复调用循环" not in (ar3.error or ""), ar3.error)
     check("loopjob.no_tool_not_published",
           counters3["publish"] == 0 and counters3["validate"] == 0, counters3)
 
-    # ④ 无工具 + validation ok → 保持旧行为「模型给出结论，自动交付」
+    # ④ 无工具 + validation ok → 保持自动交付（旧行为保留）
     def script_deliver(i):
         if i == 0:
             return {"content": "", "tool_calls": [
@@ -1312,7 +1259,7 @@ def t_loop_guard_main_loop():
           any("自动交付" in str(e.get("text")) for e in ar4.events),
           [e.get("text") for e in ar4.events[-3:]])
 
-    # 可观测性：persist → loop_guard 快照落盘 + recent_jobs 带同名摘要
+    # ⑤ 可观测性：persist → loop_guard 快照落盘 + recent_jobs 带同名摘要（只含旧字段）
     ar5 = rt.AgentRuntime()
     ar5.job_id = "1700000000200"
     ar5.state = "error"
@@ -1323,178 +1270,137 @@ def t_loop_guard_main_loop():
     lgd = d.get("loop_guard") or {}
     rj = (d.get("recent_jobs") or [{}])[0].get("loop_guard") or {}
     check("loopjob.persisted_snapshot",
-          lgd.get("readonly_streak") == 30 and lgd.get("readonly_total") == 30
-          and lgd.get("readonly_max_streak") == 30 and lgd.get("aborted") is False
+          lgd.get("readonly_total") == 30 and lgd.get("readonly_max_streak") == 1
+          and lgd.get("dup_streak_max") == 1 and lgd.get("aborted") is False
+          and lgd.get("loop_dup_limit_high") == 200
+          and {"skills_index_lines", "skills_total", "evolve_last_op"} <= set(lgd)
           and isinstance(lgd.get("no_tool_streak"), int),
           lgd)
     check("loopjob.persisted_snapshot_in_recent_jobs",
-          rj.get("readonly_streak") == 30 and "abort_reason" in rj
-          and "epoch" not in rj, rj)
+          rj.get("readonly_total") == 30 and "abort_reason" in rj
+          and "epoch" not in rj and "loop_dup_limit_high" not in rj, rj)
     check("loopjob.persist_keeps_old_fields",
           {"job_id", "state", "summary", "tools", "last_tool_error",
            "validation", "validations", "loop_guard"} <= set(d), sorted(d))
 
 
 def t_loop_guard_v411():
-    """ENG-P0-032（V4.1.1）：LoopGuard 覆盖写类失败循环 / 无校验空转 / 文案留痕。
+    """V4.1.1 旧护栏的 V4.3.0 迁移验证：短阈值重复失败 / stale 空转 / 步级截停
+    已全部删除。本函数逐条验证「旧行为不再发生」，并保留与护栏无关的留痕/文案测试。
 
     覆盖：
-      ① 同 key 同错 3 次后第 4 次短路（不再 dispatch）+ 成功调用重置 + 换签名重置 +
-         空白折叠；短路计入 blocked_steps，连续 4 步 → aborted；
-      ② 非校验调用 39 不提示 / 40 提示（每 job 最多 1 次）/ 55 不 abort / 56 abort；
-      ③ validate/compile/finish 调用清零 stale（无论成败）；
+      ① 同 key 同错 4 次不再第 4 次短路（写类工具永不缓拦）；
+      ② 56 次无校验调用不产 stale 提示、不 abort（take_stale_notice 恒空）；
+      ③ 写工具调用即清零计数（不论成败），检查类成功推进；
       ④ 正常序列（写→读→写→compile→validate→finish）不触发任何拦截；
-      ⑤ dispatch 失败的写调用不清只读 streak / 不 epoch++；成功写 / 检查类才推进；
-      ⑥ 主循环级：C2 型 patch_rules 空 path 循环 ~7 步截停；C2b 型 edit/read 空转 56 步截停；
-      ⑦ 留痕与文案：_note_tool 记 path/value、patch_rules 空 path 新文案、
-         selftest 恢复建议、快照新字段。
+      ⑤ 运行时链路：重复 patch_rules 每次都真 dispatch；
+      ⑥ 主循环级：patch_rules 空 path 循环 / edit-read 空转都不被护栏截停，
+         只按步数预算记 error 且不发布；
+      ⑦ 留痕与文案、快照新字段与 recent_jobs 旧字段兼容。
     """
     import agent.runtime as rt
     from agent.runtime import LoopGuard
     from agent.workspace import Build, _hash_tree
 
     check("loop411.constants_sane",
-          rt.LOOP_FAIL_REPEAT == 3 and rt.LOOP_STALE_SOFT == 40
-          and rt.LOOP_STALE_ABORT == 56
-          and rt.LOOP_STALE_SOFT < rt.LOOP_STALE_ABORT
+          rt.LOOP_FAIL_REPEAT == 0 and rt.LOOP_STALE_SOFT == 0
+          and rt.LOOP_STALE_ABORT == 0 and rt.LOOP_NO_TOOL_LIMIT == 0
           and {"compile_rules", "validate", "finish", "spawn_workers"}
           <= rt.LOOP_CHECK_TOOLS
-          and rt.LOOP_STALE_RESET_TOOLS == {"compile_rules", "validate", "finish"},
+          and not hasattr(rt, "LOOP_STALE_RESET_TOOLS"),
           (rt.LOOP_FAIL_REPEAT, rt.LOOP_STALE_SOFT, rt.LOOP_STALE_ABORT))
 
-    # ① 重复失败短路：同 key 同错 3 次后第 4 次起 before 直接短路口（不再 dispatch）
+    # ① 重复失败短路已删除：同 key 同错第 4 次仍不拦、不 abort
     g = LoopGuard()
     args = {"path": "defs.x", "value": 1}
     ERR = "ERROR: path 不能为空。必须提供点分路径（首段为语义分区）……"
     before_vals = []
-    for _ in range(3):
+    for _ in range(4):
         before_vals.append(g.before("patch_rules", args))
         g.after_tool("patch_rules", args, ERR)
-    check("loop411.fail_repeat_first_three_pass",
-          all(v is None for v in before_vals) and g.repeat_blocked == 0
-          and g.readonly_streak == 0 and g.epoch == 0,
-          (before_vals, g.repeat_blocked, g.epoch))
-    b4 = g.before("patch_rules", args)
-    j4 = json.loads(b4) if b4 else {}
-    check("loop411.fail_repeat_fourth_short_circuit",
-          j4.get("ok") is False and j4.get("blocked") is True
-          and j4.get("loop_guard") is True
-          and "同一调用已连续 3 次返回相同错误" in str(j4.get("error"))
-          and "write_file" in str(j4.get("error"))
-          and j4.get("repeat") == 3 and g.repeat_blocked == 1,
-          (j4, g.repeat_blocked))
-    # 成功调用重置失败计数（同一 key 重新计）
+    check("loop411.fail_repeat_gone",
+          all(v is None for v in before_vals)
+          and g.before("patch_rules", args) is None
+          and g.repeat_blocked == 0 and g.aborted is False,
+          (before_vals, g.repeat_blocked, g.aborted))
+    # 成功调用 / 换参数 / 换错误签名都不再需要「重置失败计数」——该状态本身已删
     g2 = LoopGuard()
     for _ in range(3):
         g2.before("patch_rules", args)
         g2.after_tool("patch_rules", args, ERR)
     g2.after_tool("patch_rules", args, "OK 已定点 patch games/xiangqi/game.json 的 defs.x")
-    check("loop411.fail_repeat_reset_by_success",
-          g2.before("patch_rules", args) is None and g2._fail_count == {},
-          (g2.repeat_blocked, g2._fail_count))
-    # 换错误签名 / 换参数 → 重新计（不误判）
+    check("loop411.fail_count_symbol_removed",
+          not hasattr(g2, "_fail_count") and g2.before("patch_rules", args) is None
+          and g2.repeat_blocked == 0,
+          (hasattr(g2, "_fail_count"), g2.repeat_blocked))
     g3 = LoopGuard()
-    g3.before("patch_rules", args)
-    g3.after_tool("patch_rules", args, "ERROR: 第一种错误")
-    g3.before("patch_rules", args)
-    g3.after_tool("patch_rules", args, "ERROR: 第二种错误")
-    g3.before("patch_rules", args)
-    g3.after_tool("patch_rules", args, "ERROR: 第二种错误")
-    check("loop411.fail_repeat_sig_change_resets",
-          g3.before("patch_rules", args) is None and g3.repeat_blocked == 0,
-          (g3._fail_count, g3.repeat_blocked))
-    # 折叠空白：换行/多空格视为同一签名
-    g3b = LoopGuard()
     for sig in ("ERROR:  A\nB", "ERROR: A   B", "ERROR: A B"):
-        g3b.before("patch_rules", args)
-        g3b.after_tool("patch_rules", args, sig)
-    check("loop411.fail_repeat_whitespace_folded",
-          g3b.before("patch_rules", args) is not None and g3b.repeat_blocked == 1,
-          g3b.repeat_blocked)
-    # 不同参数 = 不同 key（不误判）
+        g3.before("patch_rules", args)
+        g3.after_tool("patch_rules", args, sig)
+    check("loop411.fail_sig_change_no_block",
+          g3.before("patch_rules", args) is None and g3.repeat_blocked == 0,
+          g3.repeat_blocked)
     g3c = LoopGuard()
     for i in range(3):
         g3c.before("patch_rules", {"path": f"defs.x{i}", "value": 1})
         g3c.after_tool("patch_rules", {"path": f"defs.x{i}", "value": 1}, ERR)
-    check("loop411.fail_repeat_different_args_ok",
-          g3c.before("patch_rules", {"path": "defs.other", "value": 1}) is None,
-          g3c.repeat_blocked)
-    # 被短路计入 blocked_steps：连续 4 步 → aborted（重复失败文案）
-    g5 = LoopGuard()
-    for _ in range(3):
-        g5.before("patch_rules", args)
-        g5.after_tool("patch_rules", args, ERR)
-    for _ in range(rt.LOOP_ABORT_AFTER_BLOCKS - 1):
-        assert g5.before("patch_rules", args) is not None
-        g5.note_step(all_readonly=False)
-    check("loop411.fail_repeat_blocked_steps_not_abort_yet",
-          g5.blocked_steps == rt.LOOP_ABORT_AFTER_BLOCKS - 1 and g5.aborted is False,
-          (g5.blocked_steps, g5.aborted))
-    assert g5.before("patch_rules", args) is not None
-    g5.note_step(all_readonly=False)
-    check("loop411.fail_repeat_aborts_after_4_blocked_steps",
-          g5.aborted is True and g5.abort_check() is True
-          and "重复失败调用循环，已自动截停" in g5.abort_reason
-          and "本轮改动未发布，当前版本保持不变" in g5.abort_reason,
-          g5.abort_reason)
+    check("loop411.fail_different_args_ok",
+          g3c.before("patch_rules", {"path": "defs.other", "value": 1}) is None)
 
-    # ② 无校验空转：39 不提示 / 40 提示（每 job 1 次）/ 55 不 abort / 56 abort
+    # ② stale 空转护栏已删除：56 次无校验调用不提示、不 abort
     gs = LoopGuard()
-    for i in range(39):
-        check_ok = gs.before("write_file", {"path": f"f{i}", "content": "x"}) is None
-        assert check_ok
-    check("loop411.stale_no_notice_at_39",
-          gs.stale_calls == 39 and gs.stale_notice == "" and gs.aborted is False
-          and gs.stale_aborted is False, (gs.stale_calls, gs.aborted))
-    gs.before("write_file", {"path": "f39", "content": "x"})
-    tip = gs.take_stale_notice()
-    check("loop411.stale_soft_notice_at_40",
-          gs.stale_calls == 40 and tip
-          and "距上次 compile_rules/validate 已连续 40 次工具调用未见校验" in tip
-          and "compile_rules()→validate()" in tip
-          and gs.take_stale_notice() == "" and gs.aborted is False,
-          (gs.stale_calls, tip))
-    for i in range(40, 55):
-        gs.before("write_file", {"path": f"f{i}", "content": "x"})
-    check("loop411.stale_no_abort_at_55",
-          gs.stale_calls == 55 and gs.aborted is False and gs.stale_aborted is False
-          and gs.take_stale_notice() == "",
-          (gs.stale_calls, gs.aborted))
-    gs.before("write_file", {"path": "f55", "content": "x"})
-    check("loop411.stale_abort_at_56",
-          gs.stale_calls == 56 and gs.aborted is True and gs.stale_aborted is True
-          and "长时间未重新校验（连续 56 次工具调用无 compile/validate）" in gs.abort_reason
-          and "疑似空转循环，已截停" in gs.abort_reason
-          and "本轮改动未发布，当前版本保持不变" in gs.abort_reason,
-          (gs.stale_calls, gs.abort_reason))
-
-    # ③ validate / compile / finish 调用（无论成败）清零 stale
+    for i in range(56):
+        assert gs.before("write_file", {"path": f"f{i}", "content": "x"}) is None
+    check("loop411.stale_gone",
+          gs.stale_calls == 0 and gs.take_stale_notice() == ""
+          and gs.aborted is False and gs.stale_aborted is False,
+          (gs.stale_calls, gs.take_stale_notice(), gs.aborted))
+    # 检查类调用（validate / compile / finish）照常不拦，无 stale 可清
     gc = LoopGuard()
     for i in range(45):
         gc.before("patch_rules", {"path": f"defs.x{i}", "value": i})
-    check("loop411.stale_reaches_soft", gc.stale_calls == 45 and gc.stale_notice != "",
-          gc.stale_calls)
     assert gc.before("validate", {}) is None
-    check("loop411.stale_reset_by_validate", gc.stale_calls == 0, gc.stale_calls)
-    for i in range(30):
-        gc.before("read_file", {"path": f"r{i}"})
-    check("loop411.stale_counts_readonly_too", gc.stale_calls == 30, gc.stale_calls)
     assert gc.before("compile_rules", {}) is None
-    check("loop411.stale_reset_by_compile", gc.stale_calls == 0, gc.stale_calls)
-    for i in range(20):
-        gc.before("patch_rules", {"path": f"defs.y{i}", "value": i})
     assert gc.before("finish", {}) is None
-    check("loop411.stale_reset_by_finish",
-          gc.stale_calls == 0 and gc.aborted is False, gc.stale_calls)
-    # 失败的 validate（FAILED）同样清零 stale（无论成败）
-    gf = LoopGuard()
-    for i in range(10):
-        gf.before("patch_rules", {"path": f"defs.z{i}", "value": i})
-    assert gf.before("validate", {}) is None
-    gf.after_tool("validate", {}, "FAILED: 校验未通过，先按下面逐条修好")
-    check("loop411.stale_reset_by_failed_validate",
-          gf.stale_calls == 0 and gf.readonly_streak == 0 and gf.aborted is False,
-          (gf.stale_calls, gf.readonly_streak))
+    check("loop411.check_tools_never_block",
+          gc.stale_calls == 0 and gc.aborted is False, gc.snapshot())
+
+    # ③ 写工具调用即清零计数（不论成败）；检查类成功推进 epoch
+    ar = rt.AgentRuntime()
+
+    async def fake_mix_dispatch(ctx, name, args):
+        if name == "patch_rules":
+            return "ERROR: path 不能为空。必须提供点分路径"
+        if name == "validate":
+            return "FAILED: 校验未通过，先按下面逐条修好"
+        if name == "write_file":
+            return "OK 已写入 games/xiangqi/game.json"
+        return "FILE-BODY"
+
+    orig_disp = rt.dispatch
+    rt.dispatch = fake_mix_dispatch
+    try:
+        async def _pump():
+            for _ in range(10):
+                await ar._guarded_dispatch(None, "read_file", {"path": "p.json"})
+            s_reads, e_reads = ar._loop_guard.readonly_streak, ar._loop_guard.epoch
+            # 失败的写调用：V4.3.0 在 before() 即清零（自由度优先，不再"不清零"）
+            await ar._guarded_dispatch(None, "patch_rules", {"path": ""})
+            s_fail, e_fail = ar._loop_guard.readonly_streak, ar._loop_guard.epoch
+            # 成功写：after_tool → on_progress → epoch++
+            await ar._guarded_dispatch(None, "write_file",
+                                       {"path": "games/xiangqi/game.json", "content": "{}"})
+            s_ok, e_ok = ar._loop_guard.readonly_streak, ar._loop_guard.epoch
+            return s_reads, e_reads, s_fail, e_fail, s_ok, e_ok
+
+        _pumped = asyncio.run(_pump())
+    finally:
+        rt.dispatch = orig_disp
+    (s_reads, e_reads, s_fail, e_fail, s_ok, e_ok) = _pumped
+    check("loop411.write_call_clears_counts_regardless_of_result",
+          s_reads == 10 and e_reads == 0 and s_fail == 0
+          and e_fail == e_reads and s_ok == 0 and e_ok == e_reads + 1,
+          (s_reads, e_reads, s_fail, e_fail, s_ok, e_ok))
 
     # ④ 正常序列（写→读→写→compile→validate→finish）不触发任何拦截
     gn = LoopGuard()
@@ -1522,57 +1428,7 @@ def t_loop_guard_v411():
           and gn.blocked_steps == 0 and gn.soft_notices == 0 and gn.stale_calls == 0,
           gn.snapshot())
 
-    # ⑤ dispatch 失败的写调用不清只读 streak / 不 epoch++；成功写与检查类才推进
-    ar = rt.AgentRuntime()
-
-    async def fake_mix_dispatch(ctx, name, args):
-        if name == "patch_rules":
-            return "ERROR: path 不能为空。必须提供点分路径"
-        if name == "validate":
-            return "FAILED: 校验未通过，先按下面逐条修好"
-        if name == "write_file":
-            return "OK 已写入 games/xiangqi/game.json"
-        return "FILE-BODY"
-
-    orig_disp = rt.dispatch
-    rt.dispatch = fake_mix_dispatch
-    try:
-        async def _pump():
-            for i in range(10):
-                await ar._guarded_dispatch(None, "read_file", {"path": f"p{i}.json"})
-            st_after_reads, ep_after_reads = (ar._loop_guard.readonly_streak,
-                                              ar._loop_guard.epoch)
-            # 失败的写调用：不清零只读 streak、不 epoch++
-            await ar._guarded_dispatch(None, "patch_rules", {"path": ""})
-            st_after_fail, ep_after_fail = (ar._loop_guard.readonly_streak,
-                                            ar._loop_guard.epoch)
-            # 成功写：清零 + epoch++
-            await ar._guarded_dispatch(None, "write_file",
-                                       {"path": "games/xiangqi/game.json", "content": "{}"})
-            st_after_ok, ep_after_ok = (ar._loop_guard.readonly_streak,
-                                        ar._loop_guard.epoch)
-            # 再读 2 次 → 失败的 validate（检查类）→ 清零只读 streak
-            await ar._guarded_dispatch(None, "read_file", {"path": "q1.json"})
-            await ar._guarded_dispatch(None, "read_file", {"path": "q2.json"})
-            st_before_check = ar._loop_guard.readonly_streak
-            await ar._guarded_dispatch(None, "validate", {})
-            st_after_check = ar._loop_guard.readonly_streak
-            return (st_after_reads, ep_after_reads, st_after_fail, ep_after_fail,
-                    st_after_ok, ep_after_ok, st_before_check, st_after_check)
-
-        _pumped = asyncio.run(_pump())
-    finally:
-        rt.dispatch = orig_disp
-    (s_reads, e_reads, s_fail, e_fail, s_ok, e_ok, s_pre_chk, s_post_chk) = _pumped
-    check("loop411.failed_write_does_not_reset_streak",
-          s_reads == 10 and s_fail == 10 and e_fail == e_reads,
-          (s_reads, s_fail, e_reads, e_fail))
-    check("loop411.success_write_progresses",
-          s_ok == 0 and e_ok == e_reads + 1, (s_ok, s_reads, e_ok, e_reads))
-    check("loop411.failed_check_resets_readonly_streak",
-          s_pre_chk == 2 and s_post_chk == 0, (s_pre_chk, s_post_chk))
-
-    # 运行时链路：同一调用同错 3 次后第 4 次不再 dispatch
+    # ⑤ 运行时链路：重复 patch_rules（写工具）每次都真 dispatch，不再第 4 次短路
     ar2 = rt.AgentRuntime()
     seen = {"patch_rules": 0}
 
@@ -1585,30 +1441,22 @@ def t_loop_guard_v411():
     rt.dispatch = fake_rep_dispatch
     try:
         async def _pump2():
-            outs = []
-            for _ in range(4):
-                outs.append(await ar2._guarded_dispatch(
-                    None, "patch_rules", {"path": "", "value": 1}))
-            return outs
+            return [await ar2._guarded_dispatch(
+                None, "patch_rules", {"path": "", "value": 1}) for _ in range(4)]
 
         outs = asyncio.run(_pump2())
     finally:
         rt.dispatch = orig_disp
-    j_last = json.loads(outs[-1])
-    check("loop411.runtime_repeat_short_circuit",
-          seen["patch_rules"] == 3 and j_last.get("blocked") is True
-          and j_last.get("loop_guard") is True
-          and "同一调用已连续 3 次返回相同错误" in str(j_last.get("error"))
-          and ar2._loop_guard.repeat_blocked == 1
+    check("loop411.runtime_write_never_short_circuits",
+          seen["patch_rules"] == 4 and all(o.startswith("ERROR") for o in outs)
+          and ar2._loop_guard.repeat_blocked == 0
           and ar2._loop_guard.aborted is False,
-          (seen, j_last, ar2._loop_guard.repeat_blocked))
+          (seen, outs, ar2._loop_guard.repeat_blocked))
     ar2._note_tool("patch_rules", {"path": "", "value": 1}, outs[-1])
     check("loop411.runtime_repeat_blocked_logged_false",
           ar2.tool_log[-1]["ok"] is False, ar2.tool_log[-1])
 
-    # ⑥ 主循环级（fake_chat 驱动 _run）：
-    #   a) C2 型：patch_rules 空 path 每次 ERROR → 3 次失败 + 4 步短路 → 截停不发布
-    #   b) C2b 型：edit_file / read_file 交替成功但一直不 validate → 56 次调用截停
+    # ⑥ 主循环级（fake_chat 驱动 _run）：两种空转都不被护栏截停，只按步数预算记 error
     tmp = Path(tempfile.mkdtemp(prefix="loop-v411-"))
     (tmp / "games/xiangqi").mkdir(parents=True)
     (tmp / "games/xiangqi/game.json").write_text('{"v": 1}', encoding="utf-8")
@@ -1625,11 +1473,11 @@ def t_loop_guard_v411():
             return {"name": "无限制象棋", "width": 9, "height": 10,
                     "interaction": "move", "games": [{"id": "xiangqi"}]}
 
-    def _run_job(script_fn, dispatch_fn):
+    def _run_job(script_fn, dispatch_fn, max_steps=8):
         counters = {"publish": 0, "validate": 0, "dispatch": 0}
         hints = {"stale": 0}
         orig = (rt.create_build, rt.AgentRuntime._chat, rt.run_validation,
-                rt.AgentRuntime._publish, rt.dispatch)
+                rt.AgentRuntime._publish, rt.dispatch, rt.MAX_ORCH_STEPS)
         step_no = {"i": 0}
 
         async def fake_chat(self, messages, who, first=False):
@@ -1657,6 +1505,7 @@ def t_loop_guard_v411():
         rt.run_validation = fake_validate
         rt.AgentRuntime._publish = fake_pub
         rt.dispatch = counting_dispatch
+        rt.MAX_ORCH_STEPS = max_steps
         ar_j = rt.AgentRuntime()
         ar_j.started_at = time.time()
         ar_j.deadline = time.time() + 100
@@ -1664,7 +1513,7 @@ def t_loop_guard_v411():
             asyncio.run(ar_j._run("测试指令", _FakeSession()))
         finally:
             (rt.create_build, rt.AgentRuntime._chat, rt.run_validation,
-             rt.AgentRuntime._publish, rt.dispatch) = orig
+             rt.AgentRuntime._publish, rt.dispatch, rt.MAX_ORCH_STEPS) = orig
         return ar_j, counters, hints
 
     def script_patch_fail(i):
@@ -1680,18 +1529,14 @@ def t_loop_guard_v411():
 
     ar_rep, cnt_rep, _ = _run_job(script_patch_fail, disp_patch_fail)
     lg_rep = ar_rep._loop_guard
-    err_rep = ar_rep.error or ""
-    check("loop411.repeat_fail_main_loop_aborts",
-          ar_rep.state == "error" and lg_rep.aborted is True
-          and lg_rep.repeat_blocked >= rt.LOOP_ABORT_AFTER_BLOCKS
-          and ar_rep.steps == rt.LOOP_FAIL_REPEAT + rt.LOOP_ABORT_AFTER_BLOCKS
-          and cnt_rep["dispatch"] == rt.LOOP_FAIL_REPEAT,
-          (ar_rep.state, ar_rep.steps, lg_rep.repeat_blocked, cnt_rep))
+    check("loop411.repeat_fail_main_loop_not_aborted",
+          ar_rep.state == "error" and lg_rep.aborted is False
+          and "步数用尽" in (ar_rep.error or "")
+          and cnt_rep["dispatch"] == 8 and cnt_rep["publish"] == 0,
+          (ar_rep.state, ar_rep.steps, lg_rep.aborted, cnt_rep))
     check("loop411.repeat_fail_main_loop_error_text",
-          "重复失败调用循环，已自动截停" in err_rep
-          and "本轮改动未发布，当前版本保持不变" in err_rep, err_rep)
-    check("loop411.repeat_fail_main_loop_not_published",
-          cnt_rep["publish"] == 0 and cnt_rep["validate"] == 0, cnt_rep)
+          "本轮改动未发布" in (ar_rep.error or "")
+          and "重复失败调用循环" not in (ar_rep.error or ""), ar_rep.error)
 
     def script_alt(i):
         if i % 2 == 0:
@@ -1712,23 +1557,15 @@ def t_loop_guard_v411():
 
     ar_st, cnt_st, hints_st = _run_job(script_alt, disp_alt)
     lg_st = ar_st._loop_guard
-    err_st = ar_st.error or ""
-    check("loop411.stale_main_loop_aborts",
-          ar_st.state == "error" and lg_st.stale_aborted is True
-          and lg_st.aborted is True
-          and lg_st.stale_calls == rt.LOOP_STALE_ABORT
-          and ar_st.steps == rt.LOOP_STALE_ABORT,
+    check("loop411.stale_main_loop_not_aborted",
+          ar_st.state == "error" and lg_st.aborted is False
+          and lg_st.stale_aborted is False and lg_st.stale_calls == 0
+          and "步数用尽" in (ar_st.error or "") and cnt_st["publish"] == 0,
           (ar_st.state, ar_st.steps, lg_st.stale_calls, lg_st.aborted))
-    check("loop411.stale_main_loop_error_text",
-          "长时间未重新校验（连续 56 次工具调用无 compile/validate）" in err_st
-          and "疑似空转循环，已截停" in err_st
-          and "本轮改动未发布，当前版本保持不变" in err_st, err_st)
     check("loop411.stale_main_loop_notice_once",
-          hints_st["stale"] == 1, hints_st)
-    check("loop411.stale_main_loop_not_published",
-          cnt_st["publish"] == 0 and cnt_st["validate"] == 0, cnt_st)
+          hints_st["stale"] == 0, hints_st)
 
-    # ⑦ 留痕与文案
+    # ⑦ 留痕与文案（与护栏无关，保留原验证）
     ar3 = rt.AgentRuntime()
     ar3._note_tool("patch_rules", {"path": "defs.x", "value": {"a": 1}},
                    "OK 已定点 patch games/xiangqi/game.json 的 defs.x")
@@ -1791,27 +1628,27 @@ def t_loop_guard_v411():
     need_old = {"readonly_streak", "readonly_max_streak", "readonly_total",
                 "dup_blocked", "hard_blocked", "soft_notices", "blocked_steps",
                 "aborted", "abort_reason", "no_tool_streak", "epoch"}
+    need_new = {"repeat_blocked", "stale_calls", "stale_aborted",
+                "skills_index_lines", "skills_total", "evolve_last_op",
+                "loop_dup_limit_high", "dup_streak_max"}
     check("loop411.snapshot_new_fields",
-          need_old <= set(snap)
-          and {"repeat_blocked", "stale_calls", "stale_aborted"} <= set(snap),
+          need_old <= set(snap) and need_new <= set(snap),
           sorted(snap))
     ar4 = rt.AgentRuntime()
     ar4.job_id = "1700000000300"
     ar4.state = "error"
-    lg4 = LoopGuard()
-    for _ in range(3):
-        lg4.before("patch_rules", {"path": "", "value": 1})
-        lg4.after_tool("patch_rules", {"path": "", "value": 1}, "ERROR: x")
-    lg4.before("patch_rules", {"path": "", "value": 1})
-    ar4._loop_guard = lg4
+    for i in range(3):
+        ar4._loop_guard.before("read_file", {"path": f"p{i}"})
     ar4.persist()
     d4 = rt.AgentRuntime.restore("1700000000300") or {}
     lg4_d = d4.get("loop_guard") or {}
     rj4 = (d4.get("recent_jobs") or [{}])[0].get("loop_guard") or {}
     check("loop411.persisted_new_fields",
-          lg4_d.get("repeat_blocked") == 1 and lg4_d.get("stale_calls") == 3
-          and lg4_d.get("stale_aborted") is False
-          and rj4.get("repeat_blocked") == 1 and "stale_calls" in rj4
+          lg4_d.get("loop_dup_limit_high") == 200
+          and {"skills_index_lines", "skills_total", "evolve_last_op",
+               "dup_streak_max"} <= set(lg4_d)
+          and "loop_dup_limit_high" not in rj4
+          and "skills_total" not in rj4
           and "epoch" not in rj4,
           (lg4_d, rj4))
 

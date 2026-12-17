@@ -1,0 +1,17 @@
+- [plan-nine-dimension-diff] 九维差异规划：多维度改造先做体检
+- [plan-verb-to-structure] 动词拆结构：口语多动作先拆再建模
+- [topology-board-as-surface] 棋盘即写面：改形态连法特殊区
+- [topology-single-source-geometry] 判定视觉同源：提示点画面对不上
+- [expression-degenerate-value] 退化值排查：恒空恒真或全盘
+- [expression-ray-direction] 射线与方向：连续段整条线算错
+- [expression-args-and-bind] 实参绑定陷阱：语法对结果却错
+- [expression-pure-read] 判断保持纯读：想在判断里改状态
+- [discipline-read-less-write-more] 少读多写：反复读源码不动手
+- [discipline-compile-as-probe] 编译即探针：拿不准或久未校验
+- [minimal-change-patch-vs-rewrite] 定点改与整份重写：选哪种改法
+- [verify-eval-rule-sampling] 轻量抽样自测：确认真的生效
+- [verify-goal-by-real-action] 胜负靠实走验证：确认能判出来
+- [recovery-compile-error-by-path] 编译报错逐条修：报错读path按建议修
+- [recovery-tool-switch-and-stop] 换工具脱困：工具反复失败卡住
+- [semantics-disambiguate-scope] 语义消歧与作用域：口语比喻作用域
+- [semantics-reskin-detection] 换皮识别：怀疑只换棋子清单

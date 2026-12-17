@@ -252,7 +252,7 @@ def t_write_guard_real_fixtures():
 
 
 def t_write_guard_dispatch():
-    # 端到端：经 dispatch 被拒，文件未被写坏
+    # 端到端（V4.3.0 自由度契约）：腰斩写不再被拒——照常落盘，仅随 OK 返回告警
     old = copy.deepcopy(BASE)
     new = copy.deepcopy(BASE)
     new["defs"] = dict(list(new["defs"].items())[:2])
@@ -260,9 +260,14 @@ def t_write_guard_dispatch():
     b, ctx, rel = _temp_ctx(old)
     msg = asyncio.run(dispatch(ctx, "write_file", {
         "path": rel, "content": json.dumps(new, ensure_ascii=False)}))
-    check("B.dispatch.rejected", "ERROR" in msg and ("骤降" in msg or "保护" in msg or "patch_rules" in msg), msg)
+    # V4.3.0：腰斩写放行（不 reject），返回 OK + 告警关键词；玩家手动撤回兜底
+    check("B.dispatch.drop_warn_allowed", msg.startswith("OK") and
+          ("腰斩" in msg or "骤降" in msg or "告警" in msg or "⚠" in msg or "已放行" in msg), msg)
     disk = json.loads(b.read(rel))
-    check("B.dispatch.disk_intact", len(disk["defs"]) == len(BASE["defs"]), len(disk["defs"]))
+    # V4.3.0：不再保护性"磁盘不变"，新内容须真实落盘（defs/pieces 已骤降）
+    check("B.dispatch.disk_written",
+          len(disk["defs"]) == len(new["defs"]) and len(disk["pieces"]) == len(new["pieces"]),
+          f"defs={len(disk['defs'])} pieces={len(disk['pieces'])}")
 
     # 合法重写经 dispatch 放行
     b2, ctx2, rel2 = _temp_ctx(old)

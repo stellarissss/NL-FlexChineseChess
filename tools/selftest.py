@@ -22,6 +22,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import random
@@ -811,7 +812,123 @@ def _probe_turn_rhythm(eng, state, configs) -> list:
         eng.mech.roll_random_steps = orig
     return errs
 
+def _unit_main() -> int:
+    """V4.3.0 工程侧单测（无参数运行 `python tools/selftest.py`）：
+      · 反循环：同 key 199 次不截停 / 200 次才截停；写工具与编译成功清零；
+      · 校验门禁：validate 失败后 finish 仍可发布（只留 compile 硬门禁）；
+      · 技能库：路径穿越拒绝 / 近似去重 / 注入上限与总量上限。
+    输出与构建自检同格式的单行 JSON；不触碰任何真实棋局目录。
+    """
+    errors: List[str] = []
+    stats: Dict[str, Any] = {}
+    root = str(Path(__file__).resolve().parent.parent)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    try:
+        from agent.runtime import LoopGuard
+        from agent.tools import ToolContext, dispatch
+        from agent import skills as SK
+    except Exception as exc:
+        print(json.dumps({"ok": False, "errors": [f"import 失败: {exc}"],
+                          "warnings": [], "stats": {}}, ensure_ascii=False))
+        return 0
+
+    def ck(name: str, cond: bool, detail: Any = "") -> None:
+        if not cond:
+            errors.append(f"{name}: {detail}")
+
+    # ── 1) 反循环精确闸：199 不截停 / 200 截停 / 写工具清零 / 不同参数免判 ──
+    g = LoopGuard()
+    for _ in range(199):
+        g.before("read_file", {"path": "games/x/game.json"})
+    ck("loop.199_not_aborted", not g.should_abort(), g.abort_reason)
+    ck("loop.199_zero_abort", g.abort_reason == "")
+    g.before("read_file", {"path": "games/x/game.json"})
+    ck("loop.200_aborted", g.should_abort(), g.abort_reason)
+    ck("loop.200_reason", "重复" in g.abort_reason, g.abort_reason)
+    stats["loop_limit"] = g.dup_limit_high
+    g2 = LoopGuard()
+    for _ in range(20):
+        g2.before("read_file", {"path": "same"})
+    g2.after_tool("write_file", {"path": "x"}, "OK 已写入")
+    ck("loop.write_resets", not g2.should_abort() and len(g2._counts) == 0, len(g2._counts))
+    g3 = LoopGuard()
+    g3.before("read_file", {"path": "a"})
+    ck("loop.diff_key_free", g3.before("read_file", {"path": "b"}) is None)
+
+    # ── 2) 校验门禁：validate 失败后 finish 仍发布 ──
+    class _FakeBuild:
+        def changed_files(self):
+            return ["games/xiangqi/game.json"]
+
+    try:
+        from agent.runtime import AgentRuntime
+        rt = AgentRuntime()
+        rt.build = _FakeBuild()
+        rt.game_id = "xiangqi"
+
+        async def _fake_validate(build, game_id):
+            return {"ok": False, "errors": ["故意注入的校验错误"], "warnings": []}
+
+        async def _fake_publish(session, summary):
+            rt.summary = summary
+
+        rt._validate = _fake_validate
+        rt._publish = _fake_publish
+        rt.emit = lambda *a, **k: None   # 保持 selftest 只输出一行 JSON
+        ctx = ToolContext(rt.build, "xiangqi")
+        ctx.validate_hook = lambda: _fake_validate(rt.build, "xiangqi")
+        ctx.last_compile_ok = True  # compile 硬门禁已过（唯一保留的门禁）
+        ctx.rules_modified = False
+        ctx.finish_hook = lambda: rt._finish(ctx, object())
+        vmsg = asyncio.run(dispatch(ctx, "validate", {}))
+        ck("gate.validate_reports_fail", vmsg.startswith("FAILED"), vmsg[:80])
+        fmsg = asyncio.run(dispatch(ctx, "finish", {"summary": "校验失败仍交付"}))
+        ck("gate.finish_after_validate_fail", fmsg.startswith("OK"), fmsg[:120])
+        ck("gate.ctx_finished", ctx.finished is True, ctx.finished)
+        ck("gate.published", rt.summary == "校验失败仍交付", rt.summary)
+    except Exception as exc:
+        ck("gate.no_exception", False, f"{type(exc).__name__}: {exc}")
+
+    # ── 3) 技能库：路径穿越 / 去重 / 注入上限 / 总量上限 ──
+    ck("skills.traversal_rejected", SK.load_skill("../../etc/passwd") == "")
+    ck("skills.traversal_abs_rejected", SK.load_skill("/etc/passwd") == "")
+    ck("skills.load_ok", "## 何时用" in SK.load_skill("plan-nine-dimension-diff"))
+    m = SK.match_skills("把象棋改成五子棋，多维度差异")
+    ck("skills.match_limit", len(m) <= SK.MAX_INJECT_SKILLS, m)
+    ck("skills.match_dedup", len(m) == len(set(m)), m)
+    stats["skills_matched"] = m
+    allskills = SK.all_skills()
+    stats["skills_total"] = len(allskills)
+    ck("skills.index_loaded", SK.skills_index_lines() > 0)
+    # 近似去重：同 id/name 的提案不得 ADD；全新提案在 job 成功时可 ADD（候选）
+    dup = {"id": "plan-nine-dimension-diff", "name": "九维差异规划",
+           "tags": ["规划"], "body": "## 何时用\n- 多维度改造先体检"}
+    plan_dup = SK.plan_evolution(dup, allskills, True, True)
+    ck("skills.dedup_no_add", plan_dup["op"] != "ADD", plan_dup["op"])
+    fresh = {"id": "brand-new-trick", "name": "全新技巧", "tags": ["新场景"],
+             "body": "## 何时用\n- 一个从未见过的独立场景\n\n## 做法\n1. 做一件独特的事"}
+    plan_fresh = SK.plan_evolution(fresh, allskills, True, True)
+    ck("skills.fresh_add", plan_fresh["op"] == "ADD", plan_fresh["op"])
+    ck("skills.candidate_not_main", plan_fresh["candidate_only"] is True)
+    # 总量上限：伪造 80 份后不得再 ADD
+    fake_many = [{"id": f"fake-{i}", "name": f"技能{i}", "tags": [], "first": ""}
+                 for i in range(SK.MAX_SKILLS)]
+    plan_full = SK.plan_evolution(fresh, fake_many, True, True)
+    ck("skills.max_no_add", plan_full["op"] != "ADD", plan_full["op"])
+    # 体积上限：>120 行拒绝
+    big = {"id": "oversize-skill", "body": "x\n" * 130}
+    ck("skills.size_reject", SK.plan_evolution(big, allskills, True, True)["op"] == "DOWNVOTE")
+    stats["errors"] = len(errors)
+    print(json.dumps({"ok": not errors, "errors": errors, "warnings": [],
+                      "stats": stats}, ensure_ascii=False))
+    return 0
+
+
 def main() -> int:
+    # V4.3.0：无参数 = 运行工程侧单测（构建自检始终带 build_root 参数，互不影响）。
+    if len(sys.argv) < 2 or str(sys.argv[1]).startswith("--unit"):
+        return _unit_main()
     root = Path(sys.argv[1]).resolve()
     game_id = sys.argv[2] if len(sys.argv) > 2 else "xiangqi"
     plies = int(sys.argv[3]) if len(sys.argv) > 3 else MAX_PLIES_DEFAULT

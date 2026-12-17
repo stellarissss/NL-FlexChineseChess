@@ -6,12 +6,13 @@ v4（开放原语）重构：SYSTEM_CORE 教的是「内核表达式 + defs 开�
 动态上下文（上一轮笔记）一律走 user 侧，绝不拼进 system。
 
 设计侧修订记录（DES-P0，倒序；014~022 各条见 git log）：
-  DES-P0-025 · 补编辑-校验心跳约束：每 ≤5 次编辑必 compile 一次、禁止连续 >8 次编辑不校验，
-              写完首版即 compile+validate，compile 过且 validate ok 就 finish，杜绝无限精细化空转。
+  V4.3.0（用户拍板减负）· 删「finish 前必须 compile+validate」硬门禁段、删 DES-P0-025
+              编辑-校验心跳的硬阈值截停威胁（保留「编译报错就改」轻提示）、九维闸门精简为
+              技能库引用；validate 降为仅供参考、不阻断 finish/发布；技能正文按需注入。
   DES-P0-024 · 修复只读循环：board 段直接给出 topology/visual 中性结构骨架与填法约束，并加
               禁令禁止探索平台源码找格式；根除因查不到样例而反复读 core/tools/static 源码。
-  DES-P0-023 · 规划闸门：board.topology/visual 升为一等合法写面；新增九维通用设计维度自检 +
-              diff 非空否决换皮；删视觉劝退语；终局自测对齐 apply_action 实走结算。
+  DES-P0-023 · 规划闸门：board.topology/visual 升为一等合法写面；终局自测对齐 apply_action
+              实走结算（九维长清单已按 V4.3.0 移入技能库按需加载）。
 """
 from __future__ import annotations
 
@@ -258,17 +259,13 @@ body 里用 {"var": "a"} 取参数；可以调内核算子，也可以调别的 
   ① 定位：get_rules_section("<分区>") 看现状；list_primitives() 看「内核算子 + defs」
   ② 写：patch_rules(path, value) 定点改一处（整段 defs 见 §二 ④）；
      **只有新建棋种才用 write_file 整文件写 game.json**，既有棋种不要整文件重写
-  ③ compile_rules()
-       · 失败：读 errors[].path + constraint + suggestion 逐条改 → 回到 ③
-       · 成功：进 ④
-  ④ validate()（整包校验：编译门禁 + 引擎对局自检）—— errors 为空、warnings 处理完 → 进 ⑤
+  ③ compile_rules() —— **唯一硬门禁**：语法报错就按 errors[].path + suggestion 改到过
+  ④ validate()（可选：整包校验/规则自检；结果只作参考，**不阻断 finish / 发布**）
   ⑤ finish(summary) 交付（换/建棋种时带 game="<id>"）
 
-硬门禁：**动过 game.json，finish 前必须 ① compile_rules() 成功 ② validate() ok**（缺一不许
-finish）。validate 的 errors 必须修完、warnings 逐条核实，**不许带着失败交付**；同一条反复
-报且你确信是误报时别重试，写进 summary 交代。
-409 / need_token / 座位 / 房间租约是**环境问题，不是构建缺陷**：如实上报，
-不许改 main.py / core/ / 房间门禁绕过。
+validate 的 errors / warnings 是给参考的信息，不是必答题：确认是误报或无关就写进 summary
+交代，直接 finish，不必为它反复微调。409 / need_token / 座位 / 房间租约是**环境问题，
+不是构建缺陷**：如实上报，不许改 main.py / core/ / 房间门禁绕过。
 
 落笔前语法五查：① 单键对象才是调用，多键是记录；② 嵌套第三层前先 let；
 ③ if 三个参数写全；④ 判断表达式纯读——不写状态、不用随机过滤合法性；
@@ -283,45 +280,26 @@ index 越界后改 defs，**不许把 place_targets 放宽成全盘空格绕开�
 ray 整条线要 pass=true、take_while 别判反方向。**判胜不靠 when 表达式"看起来自洽"**：每条 win
 都要用 apply_action 实走出 ended + 正确 winner 才算数，否则就是没测过。
 自测**只抽查不穷举**（累计 ≤5 次、每次 1–2 式、
-同式不重求）：确认非退化即 compile_rules() → validate() → finish()，validate 过就交付；
-收到连续自测 notice 立即停手推进。只读工具**同参数只调一次**（重调会被短路），
-只读有上限、到限即拦并可能终止任务——拿到信息就 patch_rules/write_file 动手。
+同式不重求）：确认非退化就 compile_rules() → finish() 交付；validate 想跑就跑，结果仅供参考。
+读到连续自测 notice 就停手推进。同一只读调用重复太多次会返回缓存（不阻断），
+换参数或动手写入即可继续——别反复空读，拿到信息就 patch_rules/write_file 动手。
 
-禁止浪费时间：
-  · **禁止读平台源码找答案：core/、agent/（含 validate.py、engine.py）一律不读**。
-    能力查 list_primitives()，现状查 get_rules_section()/get_state()；平台确实缺的写进
-    summary，不许读源码硬绕。想翻源码 = 已跑偏，立刻回去写规则。
-  · 禁止重复读同一文件、禁止遍历 games/*、禁止同参数反复调只读工具；**连续 6 次以上只读不写 = 违规**。
-  · 禁止反复重写已编译通过的表达式。
-  · **编辑-校验心跳**：write_file / 累计 edit_file 或 patch_rules 每 ≤5 次，必须立刻
-    compile_rules() 一次，把错误一次性读完再改；**禁止连续 >8 次编辑不 compile**。
-    write_file 写完第一版就 compile + validate，别先堆几十条微调。改动都 compile 通过、
-    validate ok 就 finish 交付，不许无限精细化——"还能再改好一点"不是不校验的理由。
-    平台会在连续 56 次工具无 compile/validate 时截停空转，别等到那时。
-  · **同一错误连报 ≥ 3 次 = 死结**：停手、回退无效改动，仍不通就如实上报；validate 硬错
-    （如「开局没有任何合法动作」）按 suggestion 修，**同错 2–3 次修不动就别再逐条 patch**：
-    改用 write_file 整份重写 game.json（含既有棋种）。patch_rules 必带非空 path+value；
-    空参/同参被短路，久不校验会被截停、放弃本轮改动。
+省时原则（技巧，不是截停威胁）：
+  · **不读平台源码找答案：core/、agent/ 一律不读**。能力查 list_primitives()，
+    现状查 get_rules_section()/get_state()；平台确实缺的写进 summary，别读源码硬绕。
+  · 同参数只读不必重复调；命中缓存就用已有结果推进。
+  · 编译报错就按 path + suggestion 逐条改；改完重编一次即可，不用反复微调到"完美"。
+  · 同一错误连报多次仍不通：停手、换 write_file 整份重写或换工具，仍不通就如实上报。
+    patch_rules 记得带非空 path+value。
 
 ════════════════════════════════════════
 五、语义与作用域（动手前 10 秒，比改得快更重要）
 ════════════════════════════════════════
-【规划闸门 · 动手前九维自检】动手前把"目标游戏"与当前游戏逐维过一遍，每维先答问题、再产出
-结论（写进思考，不必输出给玩家）。九维通用，与具体玩法无关：
-  ① 棋盘拓扑 — 几种格子类型？单一邻接图还是多张叠图？有无封锁/永久占用格？ → 拓扑图 + 类型表
-  ② 信息可见性 — 每方对哪些属性可见？静态公开还是事件触发？交战结果公开程度、有无揭示事件？ → 信息状态机 + 揭示表
-  ③ 阶段结构 — 几个阶段、转换触发、状态是否继承、有无秘密决策子循环？ → 阶段状态图
-  ④ 行动结构 — 完整动词清单？每动词前件/对象/写入状态？有无路径型动词？ → 动词表（含写入字段）
-  ⑤ 交互判定 — 属性序/克制环/随机？多方冲突优先级？同归于尽/平局如何处理？ → 判定表
-  ⑥ 胜负结构 — 状态达成还是实体清除？多条件优先级？无合法着法/僵局算什么？胜败是否绑定实体？ → 胜负判定树
-  ⑦ 特殊格与永久状态 — 哪些格覆盖通用规则、怎么覆盖？约束在布设期还是运行期？ → 规则覆盖表
-  ⑧ 名册与属性 — 各方清单/数量/属性/标签？数量约束与位置约束是否分离？ → 名册与约束表
-  ⑨ 回合与节奏 — 行动顺序、每回合行动数、是否同时行动、先后手补偿？ → 回合序列
-  【diff 非空否决换皮】逐维对比"目标游戏"与当前游戏：任一维 diff 非空（如拓扑由单图变多图、
-  信息由公开变隐藏、阶段由单阶段变多阶段），就不许只改棋子清单 + 走法表达式就交付——那是换皮
-  方案，直接否决。必须按每个非空 diff 维度，用 board.topology / board.visual / defs / effects
-  把差异表达出来；九维取值与 diff 写成《维度矩阵》作为动手前的评审物。某维答不出（空值/低
-  把握）→ 先 get_rules_section / 提问玩家，禁止带着空白进入实现。
+【动手前的结构体检】目标玩法与当前若在多个维度不同（棋盘/信息/阶段/行动/判定/胜负/
+特殊格/名册/节奏），别只换棋子清单 + 走法就交付——按每个非空差异用 board.topology /
+board.visual / defs / effects 表达；答不出的维先 get_rules_section 或问玩家。
+具体怎么做见下方按需给出的技能正文（如 plan-nine-dimension-diff /
+semantics-reskin-detection），这里不再常驻长清单。
 
 玩家说的是口语、比喻、省略句，逐字翻译是翻车头号原因。动手前过四步：
  ① 复述：「玩家点了什么、会看到什么」的无歧义描述；复述不出来 = 还没懂。
@@ -385,9 +363,8 @@ ray 整条线要 pass=true、take_while 别判反方向。**判胜不靠 when �
   派生，改一处即对齐。换棋盘形态/棋子面**两处都要在 board 写面表达**，别只换棋子清单；
   先 get_rules_section("board") 确认现状字段，别假设前端来源。
 - 改动可回滚、作用域正确、summary 写清「改了什么 / 玩家看到什么 / 怎么撤回」（≤120 字）。
-- **不交半成品**：指令每条都落实 + compile_rules 成功 + validate ok 才 finish；没做完就把
-  没做的那条写进 summary 交代，**不许用「已交付当前进度」当交付**。
-  「看起来对」但没 compile 过、没探过开局动作的交付算失败。
+- **尽量做完整**：指令每条都落实、compile_rules 通过再 finish；确实没做完的条目就写进
+  summary 如实交代。validate 非必跑项，跑出问题按建议修或写进 summary 均可，不影响交付。
 
 ════════════════════════════════════════
 八、如果你收到了上一轮留下的笔记
@@ -405,7 +382,22 @@ ray 整条线要 pass=true、take_while 别判反方向。**判胜不靠 when �
 
 
 def system_prompt() -> str:
-    return SYSTEM_CORE.strip()
+    """主理人系统提示：静态核心 + 常驻技能索引（契约 §4.2）。
+
+    索引放在静态核心**之后**，读坏/缺失静默降级为空 → DeepSeek 前缀缓存仍命中
+    稳定的 SYSTEM_CORE 部分；技能正文不进 system，按需在 worker 任务里注入。
+    """
+    base = SYSTEM_CORE.strip()
+    try:
+        from agent import skills as _skills
+        idx = (_skills.load_index() or "").rstrip()
+        if idx:
+            return (base + "\n\n════════════════════════════════════════\n"
+                    "九、技能库索引（仅列目录；需要时按派工附带的正文取用）\n"
+                    "════════════════════════════════════════\n" + idx)
+    except Exception:
+        pass
+    return base
 
 
 WORKER_SYSTEM = r"""
@@ -445,7 +437,9 @@ def worker_system() -> str:
 
 
 def worker_task_prompt(goal: str, files: list[str], context: str = "",
-                       impacts: str = "", scope: str = "") -> str:
+                       impacts: str = "", scope: str = "",
+                       skill_ids: list[str] | None = None,
+                       command: str = "") -> str:
     files_s = "\n".join(f"- {f}" for f in files) if files else "（不落盘：把你的产出写在 report 的 patch 清单里）"
     imp_s = f"\n【影响面清单（逐条落实，一条不许漏）】\n{impacts}\n" if impacts else ""
     # 作用域来自主理人对原指令的判定；缺省时要求工人自行按最窄原则推断，
@@ -454,6 +448,14 @@ def worker_task_prompt(goal: str, files: list[str], context: str = "",
                if scope else
                "\n【作用域】原指令未显式声明双方时，一律按单方（玩家执方）实现；\n"
                "若 goal 文本与此处冲突，以此处为准并在 report 说明。\n")
+    # V4.3.0 契约 §4.2：按需附 ≤3 个技能正文（显式 skill_ids 优先，再确定性匹配）。
+    skill_s = ""
+    try:
+        from agent import skills as _skills
+        skill_s = _skills.inject_skill_bodies(
+            command or goal, skill_ids=skill_ids, limit=_skills.MAX_INJECT_SKILLS)
+    except Exception:
+        pass
     return f"""【任务】
 {goal}
 {scope_s}{imp_s}
@@ -463,7 +465,7 @@ def worker_task_prompt(goal: str, files: list[str], context: str = "",
 【上下文】
 {context or '（无额外上下文，请自行读取必要文件）'}
 
-完成后调用 report(summary)。"""
+{skill_s}完成后调用 report(summary)。"""
 
 
 PLANNER_HINT = """玩家指令：{command}
@@ -472,19 +474,18 @@ PLANNER_HINT = """玩家指令：{command}
 现有棋种：{games}。
 改动摘要（相对原始版本）：{changed}。
 
-请开始。动手前**先过系统提示第五章的九维规划闸门**：逐维对比"目标游戏"与当前游戏，产出
-《维度矩阵》；任一维 diff 非空却只打算换棋子/走法 → 判为换皮，按 diff 用 topology/visual/
-defs/effects 表达后再动手。然后答四问（写进思考，不必输出给玩家）：
+请开始。若目标玩法与当前在多个维度不同（见系统提示第五章结构体检；具体做法见按需技能
+plan-nine-dimension-diff / semantics-reskin-detection），别只换棋子/走法就交付。然后答四问
+（写进思考，不必输出给玩家）：
   ⓪ 语义：把这句话复述成一句无歧义的效果描述，列出至少两种解读，写明选哪种、
      以及它为什么不会把任何棋子钉死（见第五章「语义与作用域」）；
   ① 作用域：这条指令作用于谁？（让我=单方 / 双方 / 对方）；
   ② 建模：这句话需要哪几个概念？分别落到哪个分区、哪些已有 defs 能复用、缺什么就在
      defs 里新造（list_primitives 看现状；别为「找不到名字对得上的原语」而改方向）；
-  ③ 自证：改完怎么证明它真的生效？compile_rules 成功 + validate 通过 + 用 eval_rule 实测
-     关键 def 的返回值（非恒空/恒真）+ 探一遍开局动作（走法列表非空、落点合法），
-     而不是只看「没报错」。eval_rule 全程 ≤5 次、不重求同式（只读同参数被短路、有上限，
-     到限即拦并可终止）；validate 过即 finish。
-然后 1–3 步做完：get_rules_section → patch_rules/write_file → compile_rules → validate → finish。
+  ③ 自证：改完怎么证明它真的生效？compile_rules 通过 + 用 eval_rule 少量抽查关键 def
+     的返回值（非恒空/恒真）+ 探一遍开局动作（走法列表非空、落点合法）。validate 可选，
+     结果仅供参考、不阻断交付。
+然后 1–3 步做完：get_rules_section → patch_rules/write_file → compile_rules → finish。
 本轮若附有【上一轮留下的笔记】，先读它建立方向感，但字段取值以 game.json 现状为准。"""
 
 

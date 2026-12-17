@@ -457,7 +457,7 @@ def t_fast_path_gate():
         ctx.py_written = False
         return b, ctx
 
-    # (1) fast 通道 + 开局即终局（goal.when 恒真）→ 必须被拦，不发布
+    # (1) fast 通道 + 开局即终局（goal.when 恒真）→ V4.3.0 告警放行，照常发布 + 玩家可撤回
     root_bad = _mk_selftest_root(good)
     bad = json.loads(json.dumps(good))
     bad["goal"]["win"] = [{"id": "always_on", "priority": 1, "for": "$side", "when": True}]
@@ -479,9 +479,11 @@ def t_fast_path_gate():
     finally:
         rt.AgentRuntime._publish = orig_pub
     check("fast_gate.is_fast_path_true", fast_ok is True, fast_ok)
-    check("fast_gate.opening_terminal_blocked",
-          msg_bad.startswith("FAILED") and "开局即终局" in msg_bad
-          and ctx_bad.finished is False and published == []
+    # V4.3.0 契约 §4.5：校验错误不再阻断发布——告警存在 + 照常发布 + 玩家可撤回兜底
+    check("fast_gate.opening_terminal_warn_publishes",
+          msg_bad.startswith("OK 已发布（快速通道") and "开局即终局" in msg_bad
+          and "校验未通过但按自由度契约照常发布" in msg_bad and "手动撤回" in msg_bad
+          and published == ["把胜利条件改成永远成立"]
           and ar.validation.get("ok") is False,
           (msg_bad[:160], published, ar.validation.get("ok")))
 
@@ -512,7 +514,7 @@ def t_fast_path_gate():
           (msg_ok[:120], published2))
     check("fast_gate.normal_fast_replace_fast_enough", dt < 8.0, f"{dt:.2f}s")
 
-    # (3) fast 通道 + 首手即终局 → 硬错误拦下不发布（ENG-P0-026 前只是 warning）
+    # (3) fast 通道 + 首手即终局 → V4.3.0 告警放行，照常发布 + 玩家可撤回（validations 仍留证据）
     tiny = {
         "_schema": "v4", "meta": {"name": "tiny-two", "version": "4.0.0"},
         "board": {"size": [3, 3]}, "defs": {},
@@ -545,19 +547,20 @@ def t_fast_path_gate():
         msg_t = asyncio.run(ar3._finish(ctx_t, None))
     finally:
         rt.AgentRuntime._publish = orig_pub
-    check("fast_gate.early_end_blocked",
-          msg_t.startswith("FAILED") and "首手就分出胜负" in msg_t
-          and ctx_t.finished is False and published3 == []
+    check("fast_gate.early_end_warn_publishes",
+          msg_t.startswith("OK 已发布（快速通道") and "首手就分出胜负" in msg_t
+          and "校验未通过但按自由度契约照常发布" in msg_t and "手动撤回" in msg_t
+          and published3 == ["改了版本号"]
           and ar3.validation.get("ok") is False,
           (msg_t[:200], published3))
-    # 可观测性（ENG-P0-026）：fast 通道被拦时也留下 validations 摘要
+    # 可观测性（ENG-P0-026）：fast 通道告警放行时仍留下 validations 摘要供撤回参考
     check("fast_gate.early_end_recorded_in_validations",
           any(v.get("tool") == "finish" and v.get("ok") is False
               and any("首手就分出胜负" in e for e in (v.get("errors") or []))
               for v in (ar3.validations or [])),
           ar3.validations)
 
-    # (4) fast 通道 + effects 自走自亡（ENG-P0-034）→ 硬错误拦下不发布
+    # (4) fast 通道 + effects 自走自亡（ENG-P0-034）→ V4.3.0 告警放行，照常发布 + 玩家可撤回
     # 真机 C3/C3b 的形态：动作后 kill(piece_at(action.to)) 杀掉刚落位的自己。
     from v4_fixtures import doubeast_game
     g_sk = doubeast_game()
@@ -582,10 +585,11 @@ def t_fast_path_gate():
     finally:
         rt.AgentRuntime._publish = orig_pub
     check("fast_gate.selfkill_is_fast_path", fast_ok4 is True, fast_ok4)
-    check("fast_gate.selfkill_blocked",
-          msg_sk.startswith("FAILED") and "effects[0]" in msg_sk
+    check("fast_gate.selfkill_warn_publishes",
+          msg_sk.startswith("OK 已发布（快速通道") and "effects[0]" in msg_sk
           and "kill(piece_at(action.to))" in msg_sk
-          and ctx_sk.finished is False and published4 == []
+          and "校验未通过但按自由度契约照常发布" in msg_sk and "手动撤回" in msg_sk
+          and published4 == ["斗兽棋改版本号（effects 带自走自亡）"]
           and ar4.validation.get("ok") is False,
           (msg_sk[:240], published4))
     check("fast_gate.selfkill_recorded_in_validations",

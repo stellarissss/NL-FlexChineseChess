@@ -358,7 +358,7 @@ TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "spawn_workers",
-            "description": "并行派出多个工人同时写互不重叠的文件，显著提速。每个任务要写清目标、负责文件、接口约定。",
+            "description": "并行派出多个工人同时写互不重叠的文件，显著提速。每个任务要写清目标、负责文件、接口约定；可显式给 skill_ids，否则按任务自动附≤3个相关技能正文。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -374,6 +374,10 @@ TOOLS: List[Dict[str, Any]] = [
                                 "impacts": {"type": "string",
                                             "description": "该工人要逐条落实的影响面清单（落点→改法），一条不许漏"},
                                 "context": {"type": "string", "description": "补充上下文/字段约定"},
+                                "scope": {"type": "string",
+                                          "description": "作用域结论（单方/双方/对方），原样传下"},
+                                "skill_ids": {"type": "array", "items": {"type": "string"},
+                                              "description": "显式指定该工人要附带的相关技能 id（≤3，可省略由系统匹配）"},
                             },
                             "required": ["goal", "files"],
                         },
@@ -399,7 +403,7 @@ TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "finish",
-            "description": "交付：写入总结并发布构建（会自动刷新页面）。必须已 validate 通过。",
+            "description": "交付：写入总结并发布构建（会自动刷新页面）。建议先 compile_rules() 确认语法通过；validate 结果仅供参考、不阻断交付。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -778,7 +782,10 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         content = args.get("content")
         if content is None:
             return "ERROR: content 不能为空"
-        # V420 §6：整份覆盖既有 game.json 时拦"定义骤降"误删；换棋种/精简走合法通道。
+        # V430 §4.5：整份覆盖 game.json 的「定义骤降」保护从硬拒绝**降级为仅告警**。
+        # 工具照常落盘（自由度优先，玩家手动撤回兜底）；why 只作为告警随 OK 返回，
+        # 不再 return ERROR 拒绝写，也不回滚。换棋种/精简仍走 _sudden_drop_reason 的放行判定。
+        drop_warn = ""
         if _GAME_JSON_RE.match(rel):
             try:
                 old_text = b.read(rel)
@@ -788,12 +795,14 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
                 why = _sudden_drop_reason(old_text, str(content),
                                           getattr(ctx, "command", ""), args)
                 if why:
-                    return f"ERROR: {why}"
+                    drop_warn = ("\n⚠【腰斩告警·不拒绝写】" + why
+                                 + "（V4.3.0 自由度契约：已放行，请确认是有意精简）")
         b.write(rel, content)
         ctx.writes += 1
         ctx.cancel_fast_path(f"write_file 整文件写 {rel}")
         _track_rules_write(ctx, rel)
-        return f"OK 已写入 {rel}（{len(content)} 字符）" + _swap_engine_warning(ctx, rel)
+        return (f"OK 已写入 {rel}（{len(content)} 字符）" + drop_warn
+                + _swap_engine_warning(ctx, rel))
 
     if name == "edit_file":
         rel = args["path"].lstrip("/")
@@ -1283,8 +1292,8 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         if res.get("ok"):
             msg = f"OK 校验通过（{res.get('ms')}ms）{json.dumps(res.get('stats') or {}, ensure_ascii=False)}"
             if ws:
-                msg += ("\n⚠ 校验告警（必须逐条核实，确认与本次改动无关或确为有意设计"
-                        "才可继续 finish）：\n" + "\n".join(f"- {w}" for w in ws))
+                msg += ("\n⚠ 校验告警（供参考，可自行判断是否修正）：\n"
+                        + "\n".join(f"- {w}" for w in ws))
             return msg
         env_errs, build_errs = classify_validation_errors(res.get("errors") or [])
         if env_errs and not build_errs:
@@ -1293,8 +1302,8 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
             return ("FAILED: 校验未通过，但全部是**环境/门禁类错误**（非构建缺陷）：\n"
                     + "\n".join(f"- {e}" for e in env_errs)
                     + "\n不要为此修改 main.py / core/ / 房间门禁代码——平台已隔离校验子进程。"
-                      "这类问题由人工处理；请核实其余构建项，不要反复改代码试图消除它。")
-        msg = "FAILED: 校验未通过，禁止 finish，先按下面逐条修好再重新 validate：\n"
+                      "这类问题由人工处理；此处仅注入供参考，不阻断 finish / 发布。")
+        msg = "FAILED: 校验未通过（结果仅注入供参考，不阻断 finish / 发布）：\n"
         msg += "\n".join(f"- {e}" for e in res.get("errors") or [])
         if ws:
             msg += "\n另有告警：\n" + "\n".join(f"- {w}" for w in ws)
