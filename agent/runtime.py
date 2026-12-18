@@ -1032,11 +1032,15 @@ class AgentRuntime:
                         self.emit("warn", f"校验死结预警（连续 {breaker.streak} 次）", nudge[:160])
                         messages.append({"role": "user", "content": nudge})
 
-                # 预算护栏：长时间只读不写，强制推向实施
-                if ctx.writes == 0 and step >= 3 and step % 2 == 1:
+                # 预算护栏（V4.4.0 契约 §3①）：本轮尚未成功派工 → 引导派工，而非
+                # 自己逐条 write_file 微调。触发条件从「未写文件」改为「未派工」：
+                # 写了文件不再让提示永久消失（dispatched 只在 spawn_workers 成功时置位）。
+                if not getattr(ctx, "dispatched", False) and step >= 3 and step % 2 == 1:
                     messages.append({"role": "user", "content":
-                                     "停止继续探索。现在就动手：用 spawn_workers 并行派工，"
-                                     "或直接 write_file 写文件。契约已在系统说明里，不需要再读。"})
+                                     "停止继续探索。多写点改造请立即用 spawn_workers 按分区/"
+                                     "互不重叠文件派工分工，你只做消歧→拆分→集成→compile→finish；"
+                                     "只有单分区单写点的小改才自己定点改。契约已在系统说明里，"
+                                     "不需要再读平台源码。"})
 
             if not ctx.finished:
                 # V4.3.0：只有「同 key 连续 200 次」这一道硬闸会走到这里

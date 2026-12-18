@@ -358,7 +358,7 @@ TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "spawn_workers",
-            "description": "并行派出多个工人同时写互不重叠的文件，显著提速。每个任务要写清目标、负责文件、接口约定；可显式给 skill_ids，否则按任务自动附≤3个相关技能正文。",
+            "description": "多写点改造的标准工作方式：跨≥2个分区或同时动≥2类写点时，必须先派工分工（主理人只做消歧/拆分/集成/compile/finish）。并行派出多个工人写互不重叠的文件；每个任务写清目标、独占文件、影响面(impacts)、作用域(scope)与接口约定；可显式给 skill_ids，否则按任务自动附≤3个相关技能正文。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -459,6 +459,10 @@ class ToolContext:
         self.notes: List[str] = []
         self.writes: int = 0
         self.reads: int = 0
+        # V4.4.0 契约 §3①：本轮是否成功派工过（用于预算护栏引导派工）。
+        # 只在 spawn_workers 成功派出工人后置位；不随 write_file 改变，
+        # 故「写了一个文件」不会让派工提示永久消失。
+        self.dispatched: bool = False
         # ── v3 编译门禁状态（手册 D7/D10 / §13.1 / §14）──
         # 本轮是否动过 SSOT（game.json 或 plugins/registry.json）：脏 → finish 前必须编译成功。
         self.game_json_modified: bool = False
@@ -746,9 +750,41 @@ def _sudden_drop_reason(old_text: str, new_text: str, command: str = "",
             "或在 write_file 传 allow_defs_drop=true。")
 
 
+# V4.4.0 契约 §2.4/§3③：需 path 的工具白名单。缺 path 时在 dispatch 入口
+# 返回**可自愈** ERROR（明确告知补哪个参数、合法写点示例、重试方式），
+# 绝不抛原生 KeyError，也绝不直接 args["path"] 访问。
+# 该错误仍走正常 dispatch 返回路径 → 被 loop_call_key 记账（精确闸去重）；
+# 写工具的 before() 按自由度契约清零重复计数，不会误触发重复闸。
+_PATH_REQUIRED_TOOLS = {"read_file", "write_file", "edit_file", "delete_file", "patch_rules"}
+
+
+def _missing_path_error(name: str, ctx: "ToolContext") -> str:
+    """生成缺 path 的可自愈 ERROR 文案（契约要求含示例 + 重试指引）。"""
+    example = f"games/{ctx.game_id}/game.json"
+    if name == "patch_rules":
+        # 保留 V4.3.0 既有文案要素（test_v4_context_notes 依赖逐字子串），
+        # 仅在前缀补契约要求的可自愈指引，不破坏既有断言。
+        return (f"ERROR: path 不能为空（缺少 path 参数）。"
+                f"合法写点示例 {example}；请用正确 path 重试。"
+                "必须提供点分路径（首段为语义分区），"
+                '例：path="goal.win"、"defs.<名>.body"、"pieces.<类型>.place_targets"；'
+                "若不确定路径先 get_rules_section 查看，或直接 write_file 重写整份 "
+                f"{example}。"
+                "不要重复发送空 path 调用（会被护栏短路）。")
+    return (f"ERROR: {name} 缺少 path 参数（必填，当前为空或未提供）。"
+            f"合法写点示例 {example}；请用正确 path 重试。")
+
+
 async def dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
+    a = args or {}
+    # 契约 §2.4：必填参数前置校验 —— 在调用 _dispatch（及任何 args["path"]）
+    # 之前拦截，缺 path / 空 path 一律返回可自愈 ERROR，不抛异常。
+    if name in _PATH_REQUIRED_TOOLS:
+        pv = a.get("path")
+        if not isinstance(pv, str) or not pv.strip():
+            return _missing_path_error(name, ctx)
     try:
-        return _clip(await _dispatch(ctx, name, args or {}))
+        return _clip(await _dispatch(ctx, name, a))
     except Exception as e:
         return f"ERROR: {type(e).__name__}: {e}"
 
@@ -763,7 +799,9 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         return "\n".join(items) or "(空)"
 
     if name == "read_file":
-        rel = args["path"].lstrip("/")
+        rel = (args.get("path") or "").lstrip("/")
+        if not rel:
+            return _missing_path_error(name, ctx)
         p = b.resolve(rel)
         if not p.exists():
             return f"ERROR: 文件不存在: {rel}"
@@ -777,7 +815,9 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         return f"{head}\n{body}"
 
     if name == "write_file":
-        rel = args["path"].lstrip("/")
+        rel = (args.get("path") or "").lstrip("/")
+        if not rel:
+            return _missing_path_error(name, ctx)
         ctx.guard_write(rel)
         content = args.get("content")
         if content is None:
@@ -805,7 +845,9 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
                 + _swap_engine_warning(ctx, rel))
 
     if name == "edit_file":
-        rel = args["path"].lstrip("/")
+        rel = (args.get("path") or "").lstrip("/")
+        if not rel:
+            return _missing_path_error(name, ctx)
         ctx.guard_write(rel)
         old = args.get("old_string") or ""
         new = args.get("new_string") or ""
@@ -832,7 +874,9 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         return f"OK 已修改 {rel}" + _swap_engine_warning(ctx, rel)
 
     if name == "delete_file":
-        rel = args["path"].lstrip("/")
+        rel = (args.get("path") or "").lstrip("/")
+        if not rel:
+            return _missing_path_error(name, ctx)
         ctx.guard_write(rel)
         b.delete(rel)
         ctx.writes += 1
@@ -1316,6 +1360,9 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         if not tasks:
             return "ERROR: tasks 为空"
         results = await ctx.spawn_hook(tasks)
+        # V4.4.0 契约 §3①：只要成功派出工人（hook 已执行）就置位。
+        # 预算护栏据此判断「本轮已派工」，不再因写了文件就永久消失。
+        ctx.dispatched = True
         return json.dumps(results, ensure_ascii=False)
 
     if name == "report":

@@ -43,7 +43,7 @@ from core.meter import METER
 from core.room import COOKIE_NAME, ROOM, client_ip_from, token_slug
 from core.state import SESSION
 
-APP_VERSION = "4.3.0"
+APP_VERSION = "4.4.0"
 
 app = FastAPI(title="NL-FlexChineseChess", version=APP_VERSION)
 app.add_middleware(

@@ -828,6 +828,7 @@ def _unit_main() -> int:
         from agent.runtime import LoopGuard
         from agent.tools import ToolContext, dispatch
         from agent import skills as SK
+        from agent import prompts as PM
     except Exception as exc:
         print(json.dumps({"ok": False, "errors": [f"import 失败: {exc}"],
                           "warnings": [], "stats": {}}, ensure_ascii=False))
@@ -919,6 +920,69 @@ def _unit_main() -> int:
     # 体积上限：>120 行拒绝
     big = {"id": "oversize-skill", "body": "x\n" * 130}
     ck("skills.size_reject", SK.plan_evolution(big, allskills, True, True)["op"] == "DOWNVOTE")
+
+    # ── 4) V4.4.0 决策①：默认派工 + 小改例外（契约 §3①，SYSTEM_CORE 措辞）──
+    core = PM.SYSTEM_CORE
+    ck("v440.core_dispatch_required",
+       "必须先 spawn_workers 派工" in core and "跨 ≥2 个规则分区" in core,
+       "缺『必须先 spawn_workers 派工 / 跨 ≥2 个规则分区』")
+    ck("v440.core_two_categories",
+       "board.topology/visual" in core and "goal/effects" in core and "≥2 类" in core,
+       "缺『≥2 类写点』判据")
+    ck("v440.core_only_moderate",
+       "语义消歧 → 派工拆分 → 集成工人回报 → compile_rules → finish" in core,
+       "缺主理人职责链")
+    ck("v440.core_small_edit_exception",
+       "小改例外" in core and "仅改单个分区的单个写点" in core,
+       "缺小改例外白名单")
+
+    # ── 5) V4.4.0 决策③：缺 path 返回可自愈 ERROR，不抛 KeyError（契约 §2.4）──
+    # 用不落盘的空 ctx：前置校验在 _dispatch 之前返回，绝不触碰 build。
+    nctx = ToolContext(object(), "xiangqi")
+    for _tool in ("write_file", "edit_file", "delete_file", "read_file"):
+        for _args in ({}, {"path": ""}, {"path": "   "}):
+            _msg = asyncio.run(dispatch(nctx, _tool, _args))
+            ck(f"v440.missing_path.{_tool}",
+               isinstance(_msg, str) and _msg.startswith("ERROR:")
+               and "缺" in _msg and "path" in _msg
+               and "games/xiangqi/game.json" in _msg
+               and "请用正确 path 重试" in _msg
+               and "KeyError" not in _msg,
+               f"{_tool} {_args} -> {_msg[:120]}")
+
+    # ── 6) V4.4.0 决策②：技能双通道（主理人摘要非空 + worker 全文注入非空）──
+    sysp = PM.system_prompt()
+    ck("v440.dual_channel_summary",
+       "技能库索引" in sysp and len([l for l in sysp.splitlines() if l.strip().startswith("- [")]) >= 10,
+       sysp[-200:])
+    # worker 全文注入依赖技能命中；显式给一个确定存在的技能 id 保证非空
+    wtp2 = PM.worker_task_prompt("改造", ["games/xiangqi/game.json"],
+                                 skill_ids=["plan-nine-dimension-diff"])
+    ck("v440.dual_channel_worker_full",
+       "相关技能" in wtp2 and "plan-nine-dimension-diff" in wtp2
+       and "何时用" in SK.load_skill("plan-nine-dimension-diff"),
+       wtp2[:120])
+    # 索引新格式（`- [id] 名称：when；技巧`）须兼容：id 照常解析、整行正文（含技巧）保留
+    _mentry = SK._INDEX_ENTRY.match("- [demo-id] 名称：when 条件；一句核心技巧要点")
+    ck("v440.index_tip_format_compatible",
+       bool(_mentry) and _mentry.group(1) == "demo-id"
+       and "when 条件；一句核心技巧要点" in _mentry.group(2),
+       _mentry.groups() if _mentry else None)
+
+    # ── 7) V4.4.0 版本四处同步（契约 §4）──
+    try:
+        _main_src = (Path(root) / "main.py").read_text(encoding="utf-8")
+        _html_src = (Path(root) / "static/index.html").read_text(encoding="utf-8")
+        _js_src = (Path(root) / "static/app.js").read_text(encoding="utf-8")
+        ck("v440.version_main", 'APP_VERSION = "4.4.0"' in _main_src)
+        ck("v440.version_html_title", "v4.4.0" in _html_src)
+        ck("v440.version_html_footer", "v4.4.0 · agent driven" in _html_src)
+        ck("v440.version_js", "<b>v4.4.0</b>" in _js_src)
+        ck("v440.version_no_stale",
+           "4.3.0" not in _main_src and "v4.3.0" not in _html_src and "v4.3.0" not in _js_src)
+    except Exception as exc:
+        ck("v440.version_read", False, f"{type(exc).__name__}: {exc}")
+
     stats["errors"] = len(errors)
     print(json.dumps({"ok": not errors, "errors": errors, "warnings": [],
                       "stats": stats}, ensure_ascii=False))
