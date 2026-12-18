@@ -825,7 +825,7 @@ def _unit_main() -> int:
     if root not in sys.path:
         sys.path.insert(0, root)
     try:
-        from agent.runtime import LoopGuard
+        from agent.runtime import LoopGuard, loop_dup_notice, LOOP_DUP_LIMIT_HIGH
         from agent.tools import ToolContext, dispatch
         from agent import skills as SK
         from agent import prompts as PM
@@ -969,19 +969,88 @@ def _unit_main() -> int:
        and "when 条件；一句核心技巧要点" in _mentry.group(2),
        _mentry.groups() if _mentry else None)
 
-    # ── 7) V4.4.0 版本四处同步（契约 §4）──
+    # ── 7) V4.4.1 版本四处同步（契约 §3）──
     try:
         _main_src = (Path(root) / "main.py").read_text(encoding="utf-8")
         _html_src = (Path(root) / "static/index.html").read_text(encoding="utf-8")
         _js_src = (Path(root) / "static/app.js").read_text(encoding="utf-8")
-        ck("v440.version_main", 'APP_VERSION = "4.4.0"' in _main_src)
-        ck("v440.version_html_title", "v4.4.0" in _html_src)
-        ck("v440.version_html_footer", "v4.4.0 · agent driven" in _html_src)
-        ck("v440.version_js", "<b>v4.4.0</b>" in _js_src)
-        ck("v440.version_no_stale",
-           "4.3.0" not in _main_src and "v4.3.0" not in _html_src and "v4.3.0" not in _js_src)
+        ck("v441.version_main", 'APP_VERSION = "4.4.1"' in _main_src)
+        ck("v441.version_html_title", "v4.4.1" in _html_src)
+        ck("v441.version_html_footer", "v4.4.1 · agent driven" in _html_src)
+        ck("v441.version_js", "<b>v4.4.1</b>" in _js_src)
+        ck("v441.version_no_stale",
+           "4.4.0" not in _main_src and "v4.4.0" not in _html_src and "v4.4.0" not in _js_src
+           and "4.3.0" not in _main_src and "v4.3.0" not in _html_src and "v4.3.0" not in _js_src)
     except Exception as exc:
-        ck("v440.version_read", False, f"{type(exc).__name__}: {exc}")
+        ck("v441.version_read", False, f"{type(exc).__name__}: {exc}")
+
+    # ── 8) V4.4.1 强提示：随 n 分级 / 无诱导词 / 阈值不降 / 自由度不变（契约 §2）──
+    n4, n10, n50 = loop_dup_notice(4), loop_dup_notice(10), loop_dup_notice(50)
+    ck("v441.three_tiers_distinct", len({n4, n10, n50}) == 3, (n4, n10, n50))
+    ck("v441.tier4_gentle",
+       "重复 4 次" in n4 and "换参数" in n4 and "禁止" not in n4, n4)
+    ck("v441.tier10_explicit",
+       "重复 10 次" in n10 and "结果不变" in n10 and "finish" in n10
+       and "禁止" not in n10, n10)
+    ck("v441.tier50_hard",
+       "重复 50 次" in n50 and "禁止" in n50 and "compile_rules" in n50
+       and "终止本轮" in n50, n50)
+    ck("v441.escalating_length", len(n4) < len(n10) < len(n50),
+       (len(n4), len(n10), len(n50)))
+    ck("v441.immediate_from_tier10",
+       "立即" not in n4 and "现在就" not in n4
+       and "立即" in n10 and "现在就" not in n10
+       and "现在就" in n50, "keyword")
+    # 诱导词清零：三档文案 + 缓存淘汰分支的 hint 都不得安抚模型继续重试
+    for _tag, _txt in (("t4", n4), ("t10", n10), ("t50", n50)):
+        ck(f"v441.no_induce.{_tag}",
+           all(w not in _txt for w in ("不阻断", "非错误", "正常返回")), _txt)
+    ck("v441.core_eval_no_repeat",
+       "eval_rule 同一表达式结果不变时不要重复调用" in PM.SYSTEM_CORE
+       and "立即 compile_rules 或 finish" in PM.SYSTEM_CORE
+       and "重复探测不会改变结果" in PM.SYSTEM_CORE,
+       "缺 SYSTEM_CORE 的 eval_rule 重复探测禁令")
+    # 阈值不降 + Guard 实链路注入强提示（三档都命中返回体）
+    ck("v441.threshold_200", LOOP_DUP_LIMIT_HIGH == 200, LOOP_DUP_LIMIT_HIGH)
+    gh = LoopGuard()
+    seen = {}
+    for i in range(1, 61):
+        _r = gh.before("eval_rule", {"expr": "len(legal_moves(piece_at[0,10]))"})
+        if _r is not None:
+            seen[i] = json.loads(_r)
+    ck("v441.dup_ok_true_fields",
+       seen[4].get("ok") is True and seen[4].get("duplicate") is True
+       and seen[4].get("loop_guard") is True and bool(seen[4].get("notice")), seen[4])
+    ck("v441.guard_tier_notices",
+       seen[4]["notice"] == n4 and seen[10]["notice"] == n10
+       and seen[60]["notice"] == loop_dup_notice(60), "tier notice mismatch")
+    ck("v441.no_induce.hint",
+       all(w not in seen[4].get("hint", "") for w in ("不阻断", "非错误", "正常返回")), seen[4])
+    ck("v441.no_abort_under_200", not gh.should_abort(), gh.abort_reason)
+    # 缓存命中分支：notice 覆盖旧值、保留原 value
+    gc = LoopGuard()
+    gc.before("eval_rule", {"expr": "E"})
+    gc.after("eval_rule", {"expr": "E"},
+             json.dumps({"ok": True, "value": 7, "notice": "旧提示"}, ensure_ascii=False))
+    for _ in range(2, 11):
+        cached_r = gc.before("eval_rule", {"expr": "E"})
+    jc = json.loads(cached_r)
+    ck("v441.cached_notice_overridden",
+       jc.get("notice") == n10 and jc.get("value") == 7
+       and jc.get("duplicate") is True and jc.get("loop_guard") is True, jc)
+    # 自由度红线：强提示不阻断写工具，写工具/编译成功仍清零；不同参数不判重复
+    ck("v441.write_never_blocked", gh.before("write_file", {"path": "x"}) is None)
+    gh.after_tool("write_file", {"path": "x"}, "OK 已写入")
+    ck("v441.write_resets",
+       not gh.should_abort() and len(gh._counts) == 0, len(gh._counts))
+    gd = LoopGuard()
+    gd.before("eval_rule", {"expr": "a"})
+    ck("v441.diff_param_no_dup", gd.before("eval_rule", {"expr": "b"}) is None)
+    gn = LoopGuard()
+    gn.before("read_file", {"path": "a"})
+    gn.note_check("compile_rules")
+    ck("v441.compile_resets", len(gn._counts) == 0, len(gn._counts))
+    stats["dup_notice_tier_lengths"] = [len(n4), len(n10), len(n50)]
 
     stats["errors"] = len(errors)
     print(json.dumps({"ok": not errors, "errors": errors, "warnings": [],

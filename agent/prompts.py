@@ -297,8 +297,10 @@ ray 整条线要 pass=true、take_while 别判反方向。**判胜不靠 when �
 都要用 apply_action 实走出 ended + 正确 winner 才算数，否则就是没测过。
 自测**只抽查不穷举**（累计 ≤5 次、每次 1–2 式、
 同式不重求）：确认非退化就 compile_rules() → finish() 交付；validate 想跑就跑，结果仅供参考。
-读到连续自测 notice 就停手推进。同一只读调用重复太多次会返回缓存（不阻断），
-换参数或动手写入即可继续——别反复空读，拿到信息就 patch_rules/write_file 动手。
+读到连续自测 notice 就停手推进。eval_rule 同一表达式结果不变时不要重复调用，
+立即 compile_rules 或 finish；重复探测不会改变结果。
+同一只读调用重复太多次会返回重复标记并逐步升级提示，换参数或动手写入才能推进——
+别反复空读，拿到信息就 patch_rules/write_file 动手。
 
 省时原则（技巧，不是截停威胁）：
   · **不读平台源码找答案：core/、agent/ 一律不读**。能力查 list_primitives()，

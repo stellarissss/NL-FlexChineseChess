@@ -301,8 +301,6 @@ LOOP_CACHE_MAX_ENTRIES = 100         # dup 结果缓存：最多 100 条
 LOOP_CACHE_MAX_BYTES = 32 * 1024     # 单条 ≤32KB（更大的结果不缓存）
 LOOP_CACHE_MAX_TOTAL = 256 * 1024    # 缓存总字节上限，FIFO 淘汰最旧
 LOOP_KEYS_MAX = 500                  # 计数表上限（超出丢最旧，宁可漏判不误判）
-LOOP_DUP_NOTICE = ("同一调用本轮已重复 {n} 次，已返回缓存结果（不阻断）；"
-                   "换参数或做一次编辑/编译即可清零")
 LOOP_ABORT_DUP_MSG = ("同一调用（同工具 + 同参数）连续重复 {n} 次，判定为卡死循环，"
                       "已自动截停；本轮改动未发布，当前版本保持不变")
 LOOP_ABORT_DEFAULT_MSG = "检测到完全重复调用循环，已自动截停（本轮未发布）"
@@ -317,6 +315,28 @@ LOOP_FAIL_REPEAT = 0
 LOOP_STALE_SOFT = 0
 LOOP_STALE_ABORT = 0
 LOOP_CHECK_TOOLS = {"compile_rules", "validate", "finish", "spawn_workers"}
+
+
+def loop_dup_notice(n: int) -> str:
+    """V4.4.1：按同参重复次数 n 动态升级的强提示（阈值/截停逻辑一律不动）。
+
+    三档：4-9 温和提醒结果不变 → 10-49 明确要求换动作 → ≥50 强硬禁止同参再调用。
+    文案只促进行动，绝不给「继续重试也无妨」的暗示；不 abort、不阻断写工具，
+    写工具 / 不同参数 / 编译成功仍照旧清零（自由度契约不变）。
+    """
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        n = LOOP_DUP_NOTICE_FROM
+    if n >= 50:
+        return (f"禁止再次以相同参数调用此工具：该调用本轮已重复 {n} 次，结果始终不变；"
+                "继续重复将被判定为卡死循环并终止本轮（本轮改动不予发布）。"
+                "现在就换工具 / 换参数 / compile_rules / finish，不要重复读取同一结果。")
+    if n >= 10:
+        return (f"该调用已重复 {n} 次且结果不变，继续重试不会得到不同结果。"
+                "立即停止重复探测：换参数、做一次编辑 / 编译，或直接 finish 推进。")
+    return (f"同一调用本轮已重复 {n} 次，结果与之前完全相同。"
+            "请换参数或做一次编辑 / 编译推进，不要继续以相同参数重复调用。")
 
 
 def loop_call_key(name: str, args: Optional[Dict[str, Any]] = None) -> str:
@@ -399,13 +419,13 @@ class LoopGuard:
 
     def _dup_payload(self, key: str, n: int) -> str:
         cached = self._cache.get(key)
-        notice = LOOP_DUP_NOTICE.format(n=n)
+        notice = loop_dup_notice(n)
         if cached is None:
             return json.dumps({
                 "ok": True, "duplicate": True, "loop_guard": True,
                 "notice": notice, "repeat": n,
-                "hint": "缓存已淘汰或结果过大；请用已有信息推进（编辑 / 编译 / finish），"
-                        "不是错误、不阻断写工具。",
+                "hint": "缓存已淘汰或结果过大；立即用已有信息推进（换参数 / 编辑 / 编译 / finish），"
+                        "不要以相同参数重复调用。",
             }, ensure_ascii=False)
         try:
             payload = json.loads(cached)
@@ -1126,7 +1146,7 @@ class AgentRuntime:
         #    缓存 + notice（不阻断）；写工具 / 检查工具永不在此被拦。
         blocked = lguard.before(name, args)
         if blocked is not None:
-            why = {"dup": "完全重复调用（缓存短路，非错误）",
+            why = {"dup": "完全重复调用（已升级强提示，请立即换动作）",
                    "abort": "完全重复调用达极高位硬闸"}.get(lguard.last_action, "循环护栏")
             self.emit("warn", f"循环护栏（{why}）", blocked[:160])
             return blocked
