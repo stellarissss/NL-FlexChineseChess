@@ -27,6 +27,7 @@ import copy
 import json
 import random
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -826,7 +827,9 @@ def _unit_main() -> int:
         sys.path.insert(0, root)
     try:
         from agent.runtime import LoopGuard, loop_dup_notice, LOOP_DUP_LIMIT_HIGH
-        from agent.tools import ToolContext, dispatch
+        from agent.tools import (ToolContext, dispatch, _spawn_signature,
+                                 _repeated_write_notice, _clear_write_call_counts)
+        from agent.workspace import Build
         from agent import skills as SK
         from agent import prompts as PM
     except Exception as exc:
@@ -969,20 +972,20 @@ def _unit_main() -> int:
        and "when 条件；一句核心技巧要点" in _mentry.group(2),
        _mentry.groups() if _mentry else None)
 
-    # ── 7) V4.4.1 版本四处同步（契约 §3）──
+    # ── 7) V4.4.2 版本四处同步（契约 §4）──
     try:
         _main_src = (Path(root) / "main.py").read_text(encoding="utf-8")
         _html_src = (Path(root) / "static/index.html").read_text(encoding="utf-8")
         _js_src = (Path(root) / "static/app.js").read_text(encoding="utf-8")
-        ck("v441.version_main", 'APP_VERSION = "4.4.1"' in _main_src)
-        ck("v441.version_html_title", "v4.4.1" in _html_src)
-        ck("v441.version_html_footer", "v4.4.1 · agent driven" in _html_src)
-        ck("v441.version_js", "<b>v4.4.1</b>" in _js_src)
-        ck("v441.version_no_stale",
-           "4.4.0" not in _main_src and "v4.4.0" not in _html_src and "v4.4.0" not in _js_src
-           and "4.3.0" not in _main_src and "v4.3.0" not in _html_src and "v4.3.0" not in _js_src)
+        ck("v442.version_main", 'APP_VERSION = "4.4.2"' in _main_src)
+        ck("v442.version_html_title", "v4.4.2" in _html_src)
+        ck("v442.version_html_footer", "v4.4.2 · agent driven" in _html_src)
+        ck("v442.version_js", "<b>v4.4.2</b>" in _js_src)
+        ck("v442.version_no_stale",
+           all(_v not in _s for _v in ("4.4.1", "4.4.0", "4.3.0")
+               for _s in (_main_src, _html_src, _js_src)))
     except Exception as exc:
-        ck("v441.version_read", False, f"{type(exc).__name__}: {exc}")
+        ck("v442.version_read", False, f"{type(exc).__name__}: {exc}")
 
     # ── 8) V4.4.1 强提示：随 n 分级 / 无诱导词 / 阈值不降 / 自由度不变（契约 §2）──
     n4, n10, n50 = loop_dup_notice(4), loop_dup_notice(10), loop_dup_notice(50)
@@ -1051,6 +1054,109 @@ def _unit_main() -> int:
     gn.note_check("compile_rules")
     ck("v441.compile_resets", len(gn._counts) == 0, len(gn._counts))
     stats["dup_notice_tier_lengths"] = [len(n4), len(n10), len(n50)]
+
+    # ── 9) V4.4.2 两个软提示（契约 §2/§3）：不 abort / 不阻断 / 不误杀 ──
+    try:
+        # ① 重复派工提示出现且不阻断（spawn_hook 仍被调用）
+        scalls = {"n": 0}
+
+        async def _spawn_hook(tasks):
+            scalls["n"] += 1
+            return [{"id": f"w{scalls['n']}", "ok": True}]
+
+        sctx = ToolContext(object(), "xiangqi", role="orchestrator")
+        sctx.spawn_hook = _spawn_hook
+        task_a = {"goal": "改 board.topology 与 defs 分区", "files": ["games/xiangqi/game.json"]}
+        r1 = asyncio.run(dispatch(sctx, "spawn_workers", {"tasks": [task_a]}))
+        r2 = asyncio.run(dispatch(sctx, "spawn_workers", {"tasks": [task_a]}))
+        ck("v442.spawn_dup_notice",
+           "本轮已派过相同文件/分区的工人" in r2
+           and "本轮已派过相同文件/分区的工人" not in r1, (r1, r2))
+        ck("v442.spawn_not_blocked", scalls["n"] == 2 and sctx.dispatched is True, scalls)
+        ck("v442.spawn_sig_dedup", len(sctx.spawned_signatures) == 1, sctx.spawned_signatures)
+
+        # ② 不同文件签名不误报 + 签名稳定（不依赖 goal 措辞）
+        ck("v442.sig_stable",
+           _spawn_signature({"goal": "改 board 与 defs", "files": ["b.py", "a.py"]})
+           == _spawn_signature({"goal": "这次重写 defs 和 board，措辞完全不同",
+                                "files": ["a.py", "b.py"]}))
+        ck("v442.sig_diff_files",
+           _spawn_signature(task_a)
+           != _spawn_signature({"goal": "改 board.topology 与 defs 分区",
+                                "files": ["games/xiangqi/plugins/other.py"]}))
+        task_b = {"goal": "改 effects 与 ai 分区", "files": ["games/xiangqi/plugins/other.py"]}
+        r3 = asyncio.run(dispatch(sctx, "spawn_workers", {"tasks": [task_b]}))
+        ck("v442.spawn_diff_no_notice", "本轮已派过相同文件/分区的工人" not in r3, r3)
+        ck("v442.spawn_diff_sig_added", len(sctx.spawned_signatures) == 2,
+           sctx.spawned_signatures)
+
+        # ③ 同参写调用提示分级（2/5/20）
+        wctx = ToolContext(object(), "xiangqi")
+        wargs = {"path": "goal.win", "value": "x"}
+        notices = [_repeated_write_notice(wctx, "patch_rules", wargs) for _ in range(20)]
+        ck("v442.write_first_empty", notices[0] == "", notices[0])
+        ck("v442.write_tier_gentle",
+           "重复 2 次" in notices[1] and "确认" in notices[1], notices[1])
+        ck("v442.write_tier_explicit",
+           "重复 5 次" in notices[4] and "立即停止" in notices[4]
+           and "禁止" not in notices[4], notices[4])
+        ck("v442.write_tier_hard",
+           "重复 20 次" in notices[19] and "禁止" in notices[19]
+           and "预算" in notices[19], notices[19])
+        ck("v442.write_tiers_distinct", len({notices[1], notices[4], notices[19]}) == 3)
+        ck("v442.threshold_still_200", LOOP_DUP_LIMIT_HIGH == 200, LOOP_DUP_LIMIT_HIGH)
+
+        # ④ 不同参写调用不累积；非写工具不计数
+        dctx = ToolContext(object(), "xiangqi")
+        e1 = _repeated_write_notice(dctx, "patch_rules", {"path": "goal.win", "value": 1})
+        e2 = _repeated_write_notice(dctx, "patch_rules", {"path": "goal.win", "value": 2})
+        e3 = _repeated_write_notice(dctx, "patch_rules", {"path": "board.size", "value": 1})
+        nw = _repeated_write_notice(dctx, "read_file", {"path": "x"})
+        ck("v442.write_diff_args_independent", e1 == "" and e2 == "" and e3 == "" and nw == "",
+           (e1, e2, e3, nw))
+        ck("v442.write_diff_args_counts", len(dctx.write_call_counts) == 3,
+           dctx.write_call_counts)
+
+        # ⑤ 编译成功清零（真实 build + 合法 game.json 端到端）
+        broot = Path(tempfile.mkdtemp(prefix="v442-unit-"))
+        bld = Build("v442", broot)
+        bld.base_hashes = {}
+        bld.write("games/xiangqi/game.json",
+                  (Path(root) / "games/xiangqi/game.json").read_text(encoding="utf-8"))
+        cctx = ToolContext(bld, "xiangqi", allowed_files=["games/xiangqi/game.json"])
+        for _ in range(5):
+            _repeated_write_notice(cctx, "patch_rules", {"path": "goal.win", "value": 1})
+        ck("v442.pre_compile_count", len(cctx.write_call_counts) == 1, cctx.write_call_counts)
+        cmsg = asyncio.run(dispatch(cctx, "compile_rules", {}))
+        ck("v442.compile_ok", cctx.last_compile_ok is True, cmsg[:140])
+        ck("v442.compile_clears", cctx.write_call_counts == {}, cctx.write_call_counts)
+        # clear helper 直接清零（编译成功以外的等价入口也守约）
+        _repeated_write_notice(cctx, "patch_rules", {"path": "goal.win", "value": 1})
+        _repeated_write_notice(cctx, "patch_rules", {"path": "goal.win", "value": 1})
+        _clear_write_call_counts(cctx)
+        ck("v442.clear_helper", cctx.write_call_counts == {}, cctx.write_call_counts)
+
+        # ⑥ 写工具仍正常落盘（返回非 ERROR），且第 2 次同参追加提示（真实 build）
+        pctx = ToolContext(bld, "xiangqi", allowed_files=["games/xiangqi/game.json"])
+        p1 = asyncio.run(dispatch(pctx, "patch_rules", {"path": "meta.name", "value": "落盘测试"}))
+        p2 = asyncio.run(dispatch(pctx, "patch_rules", {"path": "meta.name", "value": "落盘测试"}))
+        _landed = json.loads(bld.read("games/xiangqi/game.json"))
+        ck("v442.write_not_blocked", p1.startswith("OK") and p2.startswith("OK"), (p1, p2))
+        ck("v442.write_no_error", "ERROR" not in p1 and "ERROR" not in p2, (p1, p2))
+        ck("v442.write_persisted",
+           _landed.get("meta", {}).get("name") == "落盘测试",
+           _landed.get("meta", {}).get("name"))
+        ck("v442.write_notice_appended",
+           "同一写调用（patch_rules）本轮已重复 2 次" in p2, p2)
+
+        # ⑦ 提示无诱导词（三档写提示 + 派工提示）
+        for _i, _t in enumerate((notices[1], notices[4], notices[19], r2)):
+            ck(f"v442.no_induce.{_i}",
+               all(w not in _t for w in ("不阻断", "非错误", "正常返回")), _t[:140])
+        stats["v442_written_tiers"] = [len(notices[1]), len(notices[4]), len(notices[19])]
+        stats["v442_spawn_signatures"] = list(sctx.spawned_signatures)
+    except Exception as exc:
+        ck("v442.no_exception", False, f"{type(exc).__name__}: {exc}")
 
     stats["errors"] = len(errors)
     print(json.dumps({"ok": not errors, "errors": errors, "warnings": [],

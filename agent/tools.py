@@ -463,6 +463,12 @@ class ToolContext:
         # 只在 spawn_workers 成功派出工人后置位；不随 write_file 改变，
         # 故「写了一个文件」不会让派工提示永久消失。
         self.dispatched: bool = False
+        # V4.4.2 契约 §2：本轮已派工任务的稳定签名（排序 files + goal 分区关键词），
+        # 用于重复派工软提示；纯记录，不硬拦、不影响派工执行。
+        self.spawned_signatures: List[str] = []
+        # V4.4.2 契约 §3：同参写调用计数（key=(工具名, 键序无关 JSON args)→次数），
+        # 用于重复写升级提示；与 LoopGuard 完全隔离，不进循环计数、不 abort、不阻断写。
+        self.write_call_counts: Dict[str, int] = {}
         # ── v3 编译门禁状态（手册 D7/D10 / §13.1 / §14）──
         # 本轮是否动过 SSOT（game.json 或 plugins/registry.json）：脏 → finish 前必须编译成功。
         self.game_json_modified: bool = False
@@ -775,6 +781,74 @@ def _missing_path_error(name: str, ctx: "ToolContext") -> str:
             f"合法写点示例 {example}；请用正确 path 重试。")
 
 
+# ── V4.4.2 契约 §2：重复派工 / 同参写调用的软提示（不 abort、不阻断）──────
+# 两者都只是"追加到返回文案"的引导，绝不 return ERROR、绝不改 LoopGuard 阈值。
+_WRITE_NOTICE_TOOLS = ("patch_rules", "write_file", "edit_file")
+# 派工签名只取「独占文件 + goal 命中的规则分区词」，不含 goal 全文，
+# 避免 LLM 措辞变化导致签名漂移（同一批文件/分区无论文案怎么写都算同一签名）。
+_SPAWN_SIGNATURE_ZONES = ("board", "defs", "pieces", "setup", "goal", "turn",
+                          "effects", "ai", "meta", "topology", "visual")
+
+
+def _stable_args_json(args: Any) -> str:
+    """键序无关的 JSON 序列化，作为「同参」判据（与 runtime.loop_call_key 同构）。"""
+    try:
+        return json.dumps(args or {}, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:
+        return repr(args)[:400]
+
+
+def _spawn_signature(task: Any) -> str:
+    """派工签名 = 排序后的独占文件 + goal 里命中的规则分区关键词（稳定、去重）。"""
+    if not isinstance(task, dict):
+        return json.dumps({"files": [], "zones": []}, sort_keys=True, ensure_ascii=False)
+    files = task.get("files") or []
+    if isinstance(files, str):
+        files = [files]
+    norm_files = sorted({str(f).strip().lstrip("/") for f in files if str(f).strip()})
+    goal = str(task.get("goal") or "").lower()
+    zones = sorted(z for z in _SPAWN_SIGNATURE_ZONES
+                   if re.search(r"\b" + re.escape(z) + r"\b", goal))
+    return json.dumps({"files": norm_files, "zones": zones},
+                      sort_keys=True, ensure_ascii=False)
+
+
+def _repeated_write_notice(ctx: ToolContext, name: str, args: Any) -> str:
+    """同参写调用第 2 次起返回升级提示；首次返回空串；绝不 abort / 不阻断写。
+
+    只对写工具有效；不同参数 = 不同 key 独立计数（认真细改不误伤）；
+    编译成功由调用方经 _clear_write_call_counts 清零。文案无"不阻断/非错误/
+    正常返回"等诱导词。
+    """
+    if name not in _WRITE_NOTICE_TOOLS:
+        return ""
+    counts = getattr(ctx, "write_call_counts", None)
+    if counts is None:
+        counts = {}
+        ctx.write_call_counts = counts
+    key = f"{name}|{_stable_args_json(args)}"
+    n = int(counts.get(key, 0)) + 1
+    counts[key] = n
+    if n <= 1:
+        return ""
+    if n <= 4:
+        return (f"⚠ 同一写调用（{name}）本轮已重复 {n} 次且参数完全相同，结果不会变化。"
+                "请先确认上一次是否已生效，再换写点 / 换参数，或 compile_rules 验证后推进。")
+    if n <= 19:
+        return (f"⚠ 同一写调用（{name}）本轮已重复 {n} 次且参数完全相同，"
+                "重复写同一处不会得到新结果。立即停止同参写入：先 compile_rules 确认改动，"
+                "或直接 finish 交付。")
+    return (f"⛔ 禁止再以相同参数重复写调用（{name}）：本轮已重复 {n} 次，结果始终不变。"
+            "现在就 compile_rules 或 finish，否则本轮预算会被耗尽。")
+
+
+def _clear_write_call_counts(ctx: ToolContext) -> None:
+    """编译成功时清零同参写计数（契约 §3）：下一次同参写重新从第 1 次计。"""
+    counts = getattr(ctx, "write_call_counts", None)
+    if isinstance(counts, dict):
+        counts.clear()
+
+
 async def dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
     a = args or {}
     # 契约 §2.4：必填参数前置校验 —— 在调用 _dispatch（及任何 args["path"]）
@@ -783,10 +857,15 @@ async def dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         pv = a.get("path")
         if not isinstance(pv, str) or not pv.strip():
             return _missing_path_error(name, ctx)
+    # V4.4.2 契约 §3：写工具同参重复软提示。非空也照常执行写操作，只追加文案。
+    notice = _repeated_write_notice(ctx, name, a)
     try:
-        return _clip(await _dispatch(ctx, name, a))
+        result = _clip(await _dispatch(ctx, name, a))
     except Exception as e:
-        return f"ERROR: {type(e).__name__}: {e}"
+        result = f"ERROR: {type(e).__name__}: {e}"
+    if notice:
+        result = result + "\n\n" + notice
+    return result
 
 
 async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
@@ -1160,6 +1239,8 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
             for w in warnings)
         ctx.last_compile_ok = ok
         if ok:
+            # V4.4.2 契约 §3：编译成功清零同参写计数（认真细改每轮重新计）。
+            _clear_write_call_counts(ctx)
             compiled = getattr(result, "compiled", None)
             sections: List[str] = []
             if isinstance(compiled, dict):
@@ -1359,11 +1440,28 @@ async def _dispatch(ctx: ToolContext, name: str, args: Dict[str, Any]) -> str:
         tasks = args.get("tasks") or []
         if not tasks:
             return "ERROR: tasks 为空"
+        # V4.4.2 契约 §2：重复派工软提示。在 spawn_hook 之前按稳定签名比对，
+        # 命中只追加醒目文案；仍照常执行 spawn_hook、仍置 dispatched=True（不硬拦）。
+        seen = getattr(ctx, "spawned_signatures", None)
+        if seen is None:
+            seen = []
+            ctx.spawned_signatures = seen
+        dup_hit = False
+        for task in tasks:
+            sig = _spawn_signature(task)
+            if sig in seen:
+                dup_hit = True
+            if sig not in seen:
+                seen.append(sig)   # 首次与重复都入列，幂等去重
         results = await ctx.spawn_hook(tasks)
         # V4.4.0 契约 §3①：只要成功派出工人（hook 已执行）就置位。
         # 预算护栏据此判断「本轮已派工」，不再因写了文件就永久消失。
         ctx.dispatched = True
-        return json.dumps(results, ensure_ascii=False)
+        out = json.dumps(results, ensure_ascii=False)
+        if dup_hit:
+            out += ("\n\n⚠ 本轮已派过相同文件/分区的工人，重复派工会互相覆盖；"
+                    "请直接集成已有工人产出，若确需重派请说明与上一轮差异。")
+        return out
 
     if name == "report":
         ctx.reported = args.get("summary") or ""
