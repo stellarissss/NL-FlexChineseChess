@@ -7,7 +7,7 @@
   3. {"var": "a.b.c"} / {"var": ["a.b", 默认值]}：取变量（点路径，数字段做下标）。
   4. {"let": {"bind": {名: 表达式}, "in": 表达式}}：局部绑定（顺序绑定，后面的看得见前面的）。
   5. {"if": [条件, 成立值, 否则值]}：三分支（短路求值）。
-  6. 多键对象（或键以 $ 开头）→ 记录字面量，逐值求值（$ 开头的键原样保留，不参与求值）。
+  6. 多键对象（或键以 $ 开头）→ 记录字面量，逐值求值（$ 仅标记键名，键原样保留；值照常参与求值）。
 
 「代码实参」：谓词算子（filter/map/any/all/count/sum/reduce/find/take_while/drop_while/
 index_of/sort/for_each/simulate）与 def 的 `code` 形参，实参不立即求值而是包成函数值：
@@ -704,7 +704,7 @@ def _compile_record(spec: dict, ctx: "ExprCtx", path: str, mode: str, depth: int
     fields = []
     for k, v in spec.items():
         if str(k).startswith("$"):
-            fields.append((k, _const(v)))
+            fields.append((k, compile_expr(v, ctx, f"{path}.{k}", mode, depth + 1, allow_mutate)))
         else:
             fields.append((k, compile_expr(v, ctx, f"{path}.{k}", mode, depth, allow_mutate)))
 
@@ -774,7 +774,8 @@ def compile_expr(spec: Any, ctx: ExprCtx, path: str,
         fields = []
         for k in keys:
             if k.startswith("$"):
-                fields.append((k, _const(spec[k])))
+                fields.append((k, compile_expr(spec[k], ctx, f"{path}.{k}", mode,
+                                               depth + 1, allow_mutate)))
             else:
                 fields.append((k, compile_expr(spec[k], ctx, f"{path}.{k}", mode,
                                                depth + 1, allow_mutate)))

@@ -972,20 +972,20 @@ def _unit_main() -> int:
        and "when 条件；一句核心技巧要点" in _mentry.group(2),
        _mentry.groups() if _mentry else None)
 
-    # ── 7) V4.4.3 版本四处同步（契约 §4）──
+    # ── 7) V4.4.5 版本四处同步（契约 §4）──
     try:
         _main_src = (Path(root) / "main.py").read_text(encoding="utf-8")
         _html_src = (Path(root) / "static/index.html").read_text(encoding="utf-8")
         _js_src = (Path(root) / "static/app.js").read_text(encoding="utf-8")
-        ck("v443.version_main", 'APP_VERSION = "4.4.3"' in _main_src)
-        ck("v443.version_html_title", "v4.4.3" in _html_src)
-        ck("v443.version_html_footer", "v4.4.3 · agent driven" in _html_src)
-        ck("v443.version_js", "<b>v4.4.3</b>" in _js_src)
-        ck("v443.version_no_stale",
-           all(_v not in _s for _v in ("4.4.2", "4.4.1", "4.4.0", "4.3.0")
+        ck("v445.version_main", 'APP_VERSION = "4.4.5"' in _main_src)
+        ck("v445.version_html_title", "v4.4.5" in _html_src)
+        ck("v445.version_html_footer", "v4.4.5 · agent driven" in _html_src)
+        ck("v445.version_js", "<b>v4.4.5</b>" in _js_src)
+        ck("v445.version_no_stale",
+           all(_v not in _s for _v in ("4.4.4", "4.4.3", "4.4.2", "4.4.1", "4.4.0", "4.3.0")
                for _s in (_main_src, _html_src, _js_src)))
     except Exception as exc:
-        ck("v443.version_read", False, f"{type(exc).__name__}: {exc}")
+        ck("v445.version_read", False, f"{type(exc).__name__}: {exc}")
 
     # ── 8) V4.4.1 强提示：随 n 分级 / 无诱导词 / 阈值不降 / 自由度不变（契约 §2）──
     n4, n10, n50 = loop_dup_notice(4), loop_dup_notice(10), loop_dup_notice(50)
@@ -1202,12 +1202,84 @@ def _unit_main() -> int:
            _ar.unresolved_semantic)
         ck("v443.prompt_semantic_gate",
            "E_REF_UNRESOLVED" in PM.SYSTEM_CORE and "自称完成不算数" in PM.SYSTEM_CORE)
+
+        # V4.4.4 回归（V4.4.5 保留：语义致命码未改）：精确三类 + E_COMBINATION_INVALID 置位/清除 + 防误杀
+        _fatal = _rt.AgentRuntime.SEMANTIC_FATAL_CODES
+        ck("v444.fatal_codes_exact",
+           len(_fatal) == 3 and set(_fatal) == {
+               "E_REF_UNRESOLVED", "E_PRIMITIVE_UNKNOWN", "E_COMBINATION_INVALID"},
+           _fatal)
+        # B：E_COMBINATION_INVALID 报出即置位；真正成功求值（非 duplicate）才清空
+        _ar.unresolved_semantic = ""
+        _ar._track_semantic_error("eval_rule", json.dumps(
+            {"ok": False, "error": "[E_COMBINATION_INVALID] piece_at 给了 2 个参数"}))
+        ck("v444.combination_invalid_set", bool(_ar.unresolved_semantic),
+           _ar.unresolved_semantic)
+        _ar._track_semantic_error("eval_rule", json.dumps(
+            {"ok": True, "value": 7, "applied": "piece_at"}))
+        ck("v444.combination_cleared_on_success", _ar.unresolved_semantic == "",
+           _ar.unresolved_semantic)
+        # C：非致命码（E_SCHEMA_TYPE）不置位，防止「精确扩三类」漂移成扩到全部错误码
+        _ar.unresolved_semantic = ""
+        _ar._track_semantic_error("eval_rule", json.dumps(
+            {"ok": False, "error": "[E_SCHEMA_TYPE] 某字段类型错"}))
+        ck("v444.non_fatal_not_flagged", _ar.unresolved_semantic == "",
+           _ar.unresolved_semantic)
+        stats["v444_semantic_fatal_codes"] = list(_fatal)
+
         stats["v443_eval_thresholds"] = [_rt.EVAL_RULE_DUP_STREAK,
                                          _rt.EVAL_RULE_SOFT_STREAK,
                                          _rt.EVAL_RULE_HARD_STREAK,
                                          _rt.EVAL_RULE_TOTAL_QUOTA]
     except Exception as exc:
         ck("v443.no_exception", False, f"{type(exc).__name__}: {exc}")
+
+    # ── 11) V4.4.5 `$` 前缀键参与求值 + 提示词契约（契约 §2/§6）──
+    try:
+        # 表达式 API 只在本分支局部 import，不改文件头
+        from core.lang.expr import ExprCtx, compile_expr
+        from core.lang.runtime import Env
+
+        # A：`$` 键值参与求值，bind n=3 得 {"$lives": 2}（不是表达式对象）
+        _v445_errs = []
+        _v445_ctx = ExprCtx(_v445_errs, {}, mode="read", locals_=("n",))
+        _v445_node = compile_expr({"$lives": {"-": [{"var": "n"}, 1]}},
+                                  _v445_ctx, "v445.lives", mode="read")
+        _v445_val = _v445_node(Env({"n": 3}))
+        stats["v445_dollar_key_eval"] = _v445_val
+        _v445_is_dict = isinstance(_v445_val, dict)
+        ck("v445.dollar_key_eval",
+           _v445_is_dict and _v445_val == {"$lives": 2}
+           and type(_v445_val["$lives"]) is int
+           and not any(callable(v) for v in _v445_val.values()),
+           (repr(_v445_val), _v445_errs))
+        ck("v445.compile_no_errors", not _v445_errs, _v445_errs)
+        # B：键名原样保留（`$` 只标记键名，不剥离）
+        ck("v445.dollar_key_name_kept",
+           _v445_is_dict and list(_v445_val.keys()) == ["$lives"],
+           repr(_v445_val))
+        # C：`$` 作为值/变量名时路径语义不变（不依赖完整 game）
+        _v445_ctx2 = ExprCtx([], {}, mode="read")
+        _v445_literal = compile_expr("$side", _v445_ctx2, "v445.side")(Env({}))
+        _v445_var = compile_expr({"var": "$side"}, _v445_ctx2, "v445.var")(
+            Env({"$side": "red"}))
+        ck("v445.dollar_value_macro_unchanged",
+           _v445_literal == "$side" and _v445_var == "red",
+           (_v445_literal, _v445_var))
+        # D：提示词三处（按名传参示例 / $ 键语义 / finish 三码）
+        _v445_core = PM.SYSTEM_CORE
+        ck("v445.prompt_named_arg_example",
+           '{"piece_at": {"pos":' in _v445_core,
+           "缺单参数算子数组型值按名传参示例")
+        ck("v445.prompt_dollar_key_semantics",
+           "$ 仅标记键名" in _v445_core and "其值照常参与求值" in _v445_core,
+           "缺 $ 键语义表述")
+        ck("v445.prompt_finish_gate_three_codes",
+           all(_code in _v445_core for _code in (
+               "E_REF_UNRESOLVED", "E_PRIMITIVE_UNKNOWN", "E_COMBINATION_INVALID")),
+           "finish 门禁三码不全")
+    except Exception as exc:
+        ck("v445.no_exception", False, f"{type(exc).__name__}: {exc}")
 
     stats["errors"] = len(errors)
     print(json.dumps({"ok": not errors, "errors": errors, "warnings": [],

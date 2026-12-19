@@ -793,8 +793,10 @@ class AgentRuntime:
         except Exception:
             pass
 
-    # V4.4.3 P1：eval_rule 运行时才暴露的语义致命错误码（编译门禁抓不到）。
-    SEMANTIC_FATAL_CODES = ("E_REF_UNRESOLVED", "E_PRIMITIVE_UNKNOWN")
+    # V4.4.4 P1：eval_rule 运行时才暴露的语义致命错误码（编译门禁抓不到）。
+    # 第三类 E_COMBINATION_INVALID：运行时实参个数不匹配，编译门禁抓不到，与超级兵案例同类。
+    SEMANTIC_FATAL_CODES = ("E_REF_UNRESOLVED", "E_PRIMITIVE_UNKNOWN",
+                            "E_COMBINATION_INVALID")
 
     def _track_semantic_error(self, name: str, result: str) -> None:
         """追踪 eval_rule 的语义致命错误：报出即置位，真正重求值成功才清除。
