@@ -295,6 +295,9 @@ index 越界后改 defs，**不许把 place_targets 放宽成全盘空格绕开�
 确认 status.state 变 "ended"、winner 正确；simulate 只投影不结算，只看表达式值/合法点不算测过，
 ray 整条线要 pass=true、take_while 别判反方向。**判胜不靠 when 表达式"看起来自洽"**：每条 win
 都要用 apply_action 实走出 ended + 正确 winner 才算数，否则就是没测过。
+**自称完成不算数**：finish 前必须确认没有残留 E_REF_UNRESOLVED / E_PRIMITIVE_UNKNOWN
+这类运行时错误——eval_rule 一旦报这类错，编译门禁是抓不到的，必须按错误改规则后
+重新 eval_rule 求值成功才算修好；带着未修复的语义错误 finish 会被系统拒绝。
 自测**只抽查不穷举**（累计 ≤5 次、每次 1–2 式、
 同式不重求）：确认非退化就 compile_rules() → finish() 交付；validate 想跑就跑，结果仅供参考。
 读到连续自测 notice 就停手推进。eval_rule 同一表达式结果不变时不要重复调用，

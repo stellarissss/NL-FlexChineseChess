@@ -68,7 +68,7 @@ RECENT_JOBS_KEEP = 8
 # P1-E：同一校验错误连报 22 次、80 步耗尽。这里只产出「引导文案」由主循环注入
 # messages，不拦截 finish、不改 validate 判定，也不碰环境类错误分诊（那部分仍由
 # tools.py / _finish 各自处理），保持自由度契约。
-VALIDATE_LOOP_THRESHOLD = 4
+VALIDATE_LOOP_THRESHOLD = 20   # V4.4.3：4→20，与主闸同量级；且不再 emit warn（见主循环）
 
 
 def validate_error_signature(res: Optional[Dict[str, Any]]) -> str:
@@ -133,20 +133,27 @@ class ValidateLoopBreaker:
 # finish；而正常的 C2/C2b 只用 4–5 次就 finish。工具本身没问题（算得对），缺的是
 # 「自测要有上限」的收敛护栏。
 # 设计（三层，只作用于 eval_rule，绝不禁用 validate / finish / 编辑类工具 → 不会死锁）：
-#   1) 连续软阈值 SOFT_STREAK=10：返回体内追加 notice（提示立刻 validate→finish）；
-#   2) 连续硬阈值 HARD_STREAK=40 或 单 job 总配额 TOTAL_QUOTA=60：软禁用 eval_rule
+#   1) 连续软阈值 SOFT_STREAK=50：返回体内追加 notice（提示立刻 validate→finish）；
+#   2) 连续硬阈值 HARD_STREAK=200 或 单 job 总配额 TOTAL_QUOTA=240：软禁用 eval_rule
 #      —— 直接返回 ok=false 的配额文案、不再实际求值（不再烧 CPU/步数）；
 #      任何**非 eval_rule** 工具调用（编辑/patch/compile/validate…）或文件改动都会
 #      清零「连续」计数（连续型软禁用随之解除），但「总配额」不重置（单 job 硬顶）；
-#   3) 重复阈值 DUP_STREAK=3：同一 (expr+bindings+scope) 连续第 3 次起直接返回
+#   3) 重复阈值 DUP_STREAK=20：同一 (expr+bindings+scope) 连续第 20 次起直接返回
 #      {"ok": true, "duplicate": true, ...} 不再求值（同一表达式多算没有新信息）。
-# 阈值取值理由：正常交付的 C2/C2b 用 4–5 次（有目的抽查）；10 次 = 2 倍正常量仍不打扰；
-# 40 次已远超任何「少量关键抽查」；60 次总配额给「改一轮→再自测」留余量（一轮 10 次
-# × 最多 6 轮），对 300 步 / 360s 预算都是可承受上限。
-EVAL_RULE_SOFT_STREAK = 10
-EVAL_RULE_HARD_STREAK = 40
-EVAL_RULE_TOTAL_QUOTA = 60
-EVAL_RULE_DUP_STREAK = 3
+# V4.4.3 阈值理由（根治循环误报）：主闸 LOOP_DUP_LIMIT_HIGH=200，子闸原 3/10/40/60
+# 远低于主闸且只读工具不清零，正常改造多查几步就被误判「重复/配额耗尽」并 emit warn。
+# 现统一抬到主闸同量级（dup20/soft50/hard200/quota240），并且所有循环类 emit 降级为
+# info/静默（只留 loop_stats 供复盘）。收敛提示仍随工具返回 JSON 传给 Agent，不影响自收敛。
+# V4.4.3 根治「循环误报」：主闸已放宽到 200（LOOP_DUP_LIMIT_HIGH），但本组子闸
+# 仍是 3/10/40/60 且只读工具不清零，导致正常改造被反复判重复/配额耗尽并 emit warn
+# （用户看到的 ⏳ 循环误报）。现提升到主闸同量级；循环类 emit 全部降级为 info/静默，
+# 收敛提示仍随工具返回 JSON 传给 Agent（不影响自收敛），仅从用户步骤流里消失。
+EVAL_RULE_SOFT_STREAK = 50
+EVAL_RULE_HARD_STREAK = 200
+# quota 必须 > hard：否则「连续硬闸」触发时 total 已到顶，编辑后无法再自测（破坏
+# lift-by-edit 恢复机制）。留 40 余量给「改一轮→再自测」，仍远高于正常 4–5 次。
+EVAL_RULE_TOTAL_QUOTA = 240
+EVAL_RULE_DUP_STREAK = 20
 
 EVAL_RULE_QUOTA_MSG = ("eval_rule 自测配额已用尽（连续自测未推进规则）。"
                        "请立即 validate() 并 finish()；不要再调用 eval_rule。")
@@ -217,7 +224,7 @@ class EvalRuleGovernor:
                 "ok": False, "error": EVAL_RULE_QUOTA_MSG, "blocked": True,
                 "streak": self.streak, "total": self.total,
                 "hint": "直接 validate() 检查、再 finish() 发布；要改规则先用 patch_rules/write_file"
-                        "（改完连续计数清零，但单 job 总配额 60 次不重置）。",
+                        f"（改完连续计数清零，但单 job 总配额 {self.quota} 次不重置）。",
             }, ensure_ascii=False)
         self.streak += 1
         self.total += 1
@@ -604,6 +611,10 @@ class AgentRuntime:
         # 这样事后只看 last_job.json 就能复盘（原先进程内 events 只留尾部、重启即丢）。
         self.tool_log: List[Dict[str, Any]] = []
         self.last_tool_error: str = ""
+        # V4.4.3 P1：本 job 内 eval_rule 报出但尚未修复的语义致命错误（编译门禁
+        # 抓不到 eval_rule 运行时错误，这是「完成≠正确」的漏洞）。修复后重新求值
+        # 成功即清除；finish 前若仍非空则拒绝发布。
+        self.unresolved_semantic: str = ""
         # ENG-P0-026（QA-LIVE-007 P2 可观测性）：每次 validate / compile 的摘要
         # {ts, tool, ok, errors[≤3 截断], warnings[≤2]}，只留最近 VALIDATIONS_KEEP 条。
         # 事后只看 last_job.json 就能确认「哪条硬错误拦住了 Agent」（如
@@ -778,8 +789,36 @@ class AgentRuntime:
                 self.tool_log = self.tool_log[-250:]
             if not ok:
                 self.last_tool_error = f"{lbl}: {r[:240]}"
+            self._track_semantic_error(name, r)
         except Exception:
             pass
+
+    # V4.4.3 P1：eval_rule 运行时才暴露的语义致命错误码（编译门禁抓不到）。
+    SEMANTIC_FATAL_CODES = ("E_REF_UNRESOLVED", "E_PRIMITIVE_UNKNOWN")
+
+    def _track_semantic_error(self, name: str, result: str) -> None:
+        """追踪 eval_rule 的语义致命错误：报出即置位，真正重求值成功才清除。
+
+        - 只在 eval_rule 上流转；编译成功/只读工具不清除（编译抓不到运行时引用错）。
+        - duplicate 短路（ok=true 但 duplicate=true）不算「重新验证成功」，不清除。
+        - finish 前若 unresolved_semantic 非空 → 拒绝发布，堵「完成≠正确」。
+        """
+        if name != "eval_rule":
+            return
+        try:
+            j = json.loads(result)
+        except Exception:
+            return
+        if not isinstance(j, dict):
+            return
+        err = str(j.get("error") or "")
+        if any(code in err for code in self.SEMANTIC_FATAL_CODES):
+            self.unresolved_semantic = err[:300]
+            return
+        # 真正成功求值（非 duplicate 短路且有结果）→ 视为该错误已修复。
+        if j.get("ok") is True and not j.get("duplicate") and (
+                "value" in j or j.get("applied") is not None):
+            self.unresolved_semantic = ""
 
     # ── validate / compile 摘要留痕（ENG-P0-026 P2 可观测性）──
     VALIDATIONS_KEEP = 8          # 只保留最近 N 条
@@ -854,6 +893,7 @@ class AgentRuntime:
                 "started_at": self.started_at,
                 "tools": self.tool_log[-200:],
                 "last_tool_error": self.last_tool_error,
+                "unresolved_semantic": self.unresolved_semantic,  # V4.4.3 P1
                 "validations": self.validations[-self.VALIDATIONS_KEEP:],
                 "finished_at": self.finished_at,
                 "events": self.events[-120:],
@@ -916,6 +956,7 @@ class AgentRuntime:
         self.objective_diff = []
         self.tool_log = []
         self.last_tool_error = ""
+        self.unresolved_semantic = ""
         self.validations = []
         self._eval_guard = EvalRuleGovernor()   # ENG-P0-028：每个 job 独立计数
         self._loop_guard = LoopGuard()          # ENG-P0-030：每个 job 独立的只读循环护栏
@@ -1049,8 +1090,9 @@ class AgentRuntime:
                 if any(c["name"] == "validate" for c in calls) and not ctx.finished:
                     nudge = breaker.observe(self.validation)
                     if nudge:
-                        self.emit("warn", f"校验死结预警（连续 {breaker.streak} 次）", nudge[:160])
-                        messages.append({"role": "user", "content": nudge})
+                        # V4.4.3 P0：校验死结属软提示，不再 emit warn（用户步骤流的
+                        # ⏳ 循环误报根因之一），也不再注入 messages；静默留痕供复盘。
+                        self.loop_stats["validate_breaker_streak"] = breaker.streak
 
                 # 预算护栏（V4.4.0 契约 §3①）：本轮尚未成功派工 → 引导派工，而非
                 # 自己逐条 write_file 微调。触发条件从「未写文件」改为「未派工」：
@@ -1146,9 +1188,11 @@ class AgentRuntime:
         #    缓存 + notice（不阻断）；写工具 / 检查工具永不在此被拦。
         blocked = lguard.before(name, args)
         if blocked is not None:
-            why = {"dup": "完全重复调用（已升级强提示，请立即换动作）",
-                   "abort": "完全重复调用达极高位硬闸"}.get(lguard.last_action, "循环护栏")
-            self.emit("warn", f"循环护栏（{why}）", blocked[:160])
+            # V4.4.3 P0：dup 软提示（第4次起的缓存+notice）不再 emit warn——这是
+            # 用户步骤流里 ⏳ 循环误报的主源。强提示仍随 blocked 返回给 Agent 自收敛。
+            # 真 abort（last_action=abort，200 次硬闸）极其罕见，仍保留 warn 亮出。
+            if lguard.last_action == "abort":
+                self.emit("warn", "完全重复调用循环，已自动截停", blocked[:160])
             return blocked
 
         if name in READ_ONLY_TOOLS:
@@ -1156,15 +1200,14 @@ class AgentRuntime:
             if name == "eval_rule":
                 b2 = eguard.before(args)
                 if b2 is not None:
-                    why = ("重复表达式" if eguard.last_block == "duplicate"
-                           else "自测配额用尽")
-                    self.emit("warn", f"eval_rule 护栏拦截（{why}）", b2[:160])
+                    # V4.4.3 P0：eval_rule 拦截/连续自测不再 emit warn（循环误报源）。
+                    # 结构化提示仍随 b2/after 返回给 Agent 收敛，仅静默留痕供复盘。
+                    self.loop_stats["eval_guard_block"] = eguard.last_block
                     return b2
                 r = await dispatch(ctx, name, args)
                 r = eguard.after(args, r)
                 if eguard.last_notice:
-                    self.emit("warn", f"eval_rule 连续自测 {eguard.streak} 次",
-                              eguard.last_notice[:160])
+                    self.loop_stats["eval_guard_streak"] = eguard.streak
                 return lguard.after(name, args, r)
             r = await dispatch(ctx, name, args)
             return lguard.after(name, args, r)
@@ -1337,6 +1380,15 @@ class AgentRuntime:
             ctx.finished = True
             return ("OK 无变化：本轮没有修改任何文件，未校验/未发布/未写笔记/未入回滚栈"
                     "（当前版本保持不变）。")
+        # V4.4.3 P1：编译门禁只守语法，抓不到 eval_rule 运行时的引用/原语错误。
+        # 若本 job 仍有未修复的语义致命错误 → 禁止 finish，原样推回让 Agent 修复后
+        # 重新 eval_rule 验证（成功求值会清除该状态位）。堵「显示完成/实际没达成目的」。
+        if self.unresolved_semantic:
+            ctx.finished = False
+            self.emit("warn", "未修复的语义错误，禁止 finish", self.unresolved_semantic[:160])
+            return ("FAILED: 本轮还有未修复的语义错误（eval_rule 运行时报出，编译门禁抓不到），"
+                    "禁止 finish。请按错误修正规则后重新调用 eval_rule 验证成功，再 finish。\n"
+                    + self.unresolved_semantic)
         if fast:
             # 编译门禁已在 compile_rules / tools.finish 守过（last_compile_ok is True）；
             # 这里仍省掉慢速 deep validate（check_python/check_configs/HTTP 冒烟等），

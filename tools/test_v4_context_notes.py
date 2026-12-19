@@ -609,79 +609,89 @@ def t_eval_rule_guardrail():
     import agent.runtime as rt
     from agent.runtime import EvalRuleGovernor
 
+    # V4.4.3 P0：阈值放宽到与主闸同量级（soft50/hard200/quota200/dup20），
+    # 仍是纯状态机、只作用于 eval_rule，消除「正常改造被误判循环」。
     check("guard.constants_sane",
-          rt.EVAL_RULE_SOFT_STREAK == 10 and rt.EVAL_RULE_HARD_STREAK == 40
-          and rt.EVAL_RULE_TOTAL_QUOTA == 60 and rt.EVAL_RULE_DUP_STREAK == 3
+          rt.EVAL_RULE_SOFT_STREAK == 50 and rt.EVAL_RULE_HARD_STREAK == 200
+          and rt.EVAL_RULE_TOTAL_QUOTA == 240 and rt.EVAL_RULE_DUP_STREAK == 20
           and rt.EVAL_RULE_SOFT_STREAK < rt.EVAL_RULE_HARD_STREAK <= rt.EVAL_RULE_TOTAL_QUOTA,
           (rt.EVAL_RULE_SOFT_STREAK, rt.EVAL_RULE_HARD_STREAK, rt.EVAL_RULE_TOTAL_QUOTA))
 
     OK_RESULT = json.dumps({"ok": True, "scope": "opening", "side": "red", "value": 32})
 
-    # 1) 连续软阈值：前 9 次无 notice，第 10 次起返回体带 notice（仍是 ok=true 原结果）
+    # 1) 连续软阈值：前 SOFT-1 次无 notice，第 SOFT 次起返回体带 notice（仍是 ok=true 原结果）
     g = EvalRuleGovernor()
     last = ""
-    for i in range(9):
+    for i in range(rt.EVAL_RULE_SOFT_STREAK - 1):
         a = {"expr": {"var": f"x{i}"}}          # 不同 expr，避免触发重复拦截
         assert g.before(a) is None
         last = g.after(a, OK_RESULT)
     p9 = json.loads(last)
     check("guard.soft_no_notice_before_threshold", "notice" not in p9, p9)
-    a10 = {"expr": {"var": "x9"}}
-    blocked = g.before(a10)
-    last10 = g.after(a10, OK_RESULT)
-    p10 = json.loads(last10)
+    a_soft = {"expr": {"var": f"x{rt.EVAL_RULE_SOFT_STREAK - 1}"}}
+    blocked = g.before(a_soft)
+    last_soft = g.after(a_soft, OK_RESULT)
+    psoft = json.loads(last_soft)
     check("guard.soft_notice_appended",
-          blocked is None and p10.get("ok") is True and p10.get("value") == 32
-          and "notice" in p10 and "已连续自测 10 次" in p10["notice"]
-          and "validate" in p10["notice"] and "finish" in p10["notice"]
-          and "不要逐格穷举" in p10["notice"], p10)
+          blocked is None and psoft.get("ok") is True and psoft.get("value") == 32
+          and "notice" in psoft
+          and f"已连续自测 {rt.EVAL_RULE_SOFT_STREAK} 次" in psoft["notice"]
+          and "validate" in psoft["notice"] and "finish" in psoft["notice"]
+          and "不要逐格穷举" in psoft["notice"], psoft)
     check("guard.soft_notice_recorded",
-          g.streak == 10 and g.total == 10 and "立即 validate() → finish()" in g.last_notice,
+          g.streak == rt.EVAL_RULE_SOFT_STREAK and g.total == rt.EVAL_RULE_SOFT_STREAK
+          and "立即 validate() → finish()" in g.last_notice,
           (g.streak, g.total, g.last_notice[:60]))
 
     # 2) 非 eval_rule 工具调用（编辑/patch/compile/validate）→ 连续计数清零（解除软阈值）
     g.observe_other("patch_rules", writes=1)
     check("guard.other_tool_resets_streak",
-          g.streak == 0 and g.dup_streak == 0 and g.total == 10 and g.last_key == "",
+          g.streak == 0 and g.dup_streak == 0
+          and g.total == rt.EVAL_RULE_SOFT_STREAK and g.last_key == "",
           (g.streak, g.total))
     a_after = {"expr": {"var": "x10"}}
     check("guard.other_tool_allows_eval", g.before(a_after) is None, "still blocked")
     no_notice = g.after(a_after, OK_RESULT)
     check("guard.no_notice_after_reset", "notice" not in json.loads(no_notice), no_notice)
 
-    # 3) 连续硬阈值：40 连发 → 第 41 次起软禁用（ok=false、配额文案、不再求值）
+    # 3) 连续硬阈值：HARD 连发 → 第 HARD+1 次起软禁用（ok=false、配额文案、不再求值）
     g2 = EvalRuleGovernor()
     for i in range(rt.EVAL_RULE_HARD_STREAK):
         assert g2.before({"expr": {"var": f"y{i}"}}) is None
         g2.after({"expr": {"var": f"y{i}"}}, OK_RESULT)
+    H = rt.EVAL_RULE_HARD_STREAK
     check("guard.hard_threshold_reached",
-          g2.streak == 40 and g2.total == 40 and g2.quota_exhausted(),
+          g2.streak == H and g2.total == H and g2.quota_exhausted(),
           (g2.streak, g2.total))
-    b41 = g2.before({"expr": {"var": "y40"}})
-    jb = json.loads(b41) if b41 else {}
+    b_hard = g2.before({"expr": {"var": f"y{H}"}})
+    jb = json.loads(b_hard) if b_hard else {}
     check("guard.hard_block_response",
           jb.get("ok") is False and jb.get("blocked") is True
           and "自测配额已用尽" in str(jb.get("error"))
           and "validate() 并 finish()" in str(jb.get("error")), jb)
     check("guard.hard_block_not_counted",
-          g2.total == 40 and g2.blocked_calls == 1, (g2.total, g2.blocked_calls))
+          g2.total == H and g2.blocked_calls == 1, (g2.total, g2.blocked_calls))
     # 非 eval 推进动作解除连续型软禁用（单个连续计数清零，总配额不重置）
     g2.observe_other("write_file", writes=2)
     check("guard.hard_block_lifted_by_edit",
-          g2.before({"expr": {"var": "y41"}}) is None and g2.total == 41 and g2.streak == 1,
+          g2.before({"expr": {"var": f"y{H+1}"}}) is None
+          and g2.total == H + 1 and g2.streak == 1,
           (g2.total, g2.streak))
-    g2.after({"expr": {"var": "y41"}}, OK_RESULT)
+    g2.after({"expr": {"var": f"y{H+1}"}}, OK_RESULT)
 
-    # 4) 单 job 总配额 60：即使中间穿插编辑（连续计数清零），总量到 60 也不再放行
+    # 4) 单 job 总配额 QUOTA：即使中间穿插编辑（连续计数清零），总量到顶也不再放行
+    Q = rt.EVAL_RULE_TOTAL_QUOTA
     g3 = EvalRuleGovernor()
-    for round_ in range(6):
-        for i in range(10):
+    batch = 10
+    n_rounds = Q // batch
+    for round_ in range(n_rounds):
+        for i in range(batch):
             assert g3.before({"expr": {"var": f"z{round_}-{i}"}}) is None
             g3.after({"expr": {"var": f"z{round_}-{i}"}}, OK_RESULT)
-        if round_ < 5:
+        if round_ < n_rounds - 1:
             g3.observe_other("patch_rules", writes=round_ + 1)
-    check("guard.total_quota_60_reached",
-          g3.total == 60 and g3.streak == 10, (g3.total, g3.streak))
+    check("guard.total_quota_reached",
+          g3.total == Q and g3.streak == batch, (g3.total, g3.streak))
     bq = g3.before({"expr": {"var": "z-final"}})
     jq = json.loads(bq) if bq else {}
     check("guard.total_quota_blocks",
@@ -689,21 +699,23 @@ def t_eval_rule_guardrail():
     g3.observe_other("patch_rules", writes=99)
     bq2 = g3.before({"expr": {"var": "z-final2"}})
     check("guard.total_quota_not_reset_by_edit",
-          bq2 is not None and json.loads(bq2).get("ok") is False and g3.total == 60,
+          bq2 is not None and json.loads(bq2).get("ok") is False and g3.total == Q,
           (g3.total, str(bq2)[:80]))
 
-    # 5) 重复检测：同一 (expr+bindings+scope) 第 3 次起直接返回 duplicate（不再求值）
+    # 5) 重复检测：同一 (expr+bindings+scope) 第 DUP 次起直接返回 duplicate（不再求值）
+    D = rt.EVAL_RULE_DUP_STREAK
     g4 = EvalRuleGovernor()
     same = {"expr": {"len": {"var": "pieces"}}, "bindings": {"s": "red"}, "scope": "opening"}
-    g4.before(same)
-    g4.after(same, OK_RESULT)
-    g4.before(same)
-    r2_ = g4.after(same, OK_RESULT)
-    check("guard.dup_first_two_normal",
-          "duplicate" not in json.loads(r2_) and g4.dup_streak == 2, g4.dup_streak)
+    last_dup = ""
+    for _ in range(D - 1):
+        g4.before(same)
+        last_dup = g4.after(same, OK_RESULT)
+    check("guard.dup_before_threshold_normal",
+          "duplicate" not in json.loads(last_dup) and g4.dup_streak == D - 1,
+          g4.dup_streak)
     dup = g4.before(same)
     jd = json.loads(dup) if dup else {}
-    check("guard.duplicate_third_short_circuit",
+    check("guard.duplicate_at_threshold_short_circuit",
           jd.get("ok") is True and jd.get("duplicate") is True
           and "同一表达式已求值多次" in str(jd.get("notice"))
           and jd.get("value") == 32 and g4.duplicate_calls == 1, jd)

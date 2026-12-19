@@ -972,20 +972,20 @@ def _unit_main() -> int:
        and "when 条件；一句核心技巧要点" in _mentry.group(2),
        _mentry.groups() if _mentry else None)
 
-    # ── 7) V4.4.2 版本四处同步（契约 §4）──
+    # ── 7) V4.4.3 版本四处同步（契约 §4）──
     try:
         _main_src = (Path(root) / "main.py").read_text(encoding="utf-8")
         _html_src = (Path(root) / "static/index.html").read_text(encoding="utf-8")
         _js_src = (Path(root) / "static/app.js").read_text(encoding="utf-8")
-        ck("v442.version_main", 'APP_VERSION = "4.4.2"' in _main_src)
-        ck("v442.version_html_title", "v4.4.2" in _html_src)
-        ck("v442.version_html_footer", "v4.4.2 · agent driven" in _html_src)
-        ck("v442.version_js", "<b>v4.4.2</b>" in _js_src)
-        ck("v442.version_no_stale",
-           all(_v not in _s for _v in ("4.4.1", "4.4.0", "4.3.0")
+        ck("v443.version_main", 'APP_VERSION = "4.4.3"' in _main_src)
+        ck("v443.version_html_title", "v4.4.3" in _html_src)
+        ck("v443.version_html_footer", "v4.4.3 · agent driven" in _html_src)
+        ck("v443.version_js", "<b>v4.4.3</b>" in _js_src)
+        ck("v443.version_no_stale",
+           all(_v not in _s for _v in ("4.4.2", "4.4.1", "4.4.0", "4.3.0")
                for _s in (_main_src, _html_src, _js_src)))
     except Exception as exc:
-        ck("v442.version_read", False, f"{type(exc).__name__}: {exc}")
+        ck("v443.version_read", False, f"{type(exc).__name__}: {exc}")
 
     # ── 8) V4.4.1 强提示：随 n 分级 / 无诱导词 / 阈值不降 / 自由度不变（契约 §2）──
     n4, n10, n50 = loop_dup_notice(4), loop_dup_notice(10), loop_dup_notice(50)
@@ -1157,6 +1157,57 @@ def _unit_main() -> int:
         stats["v442_spawn_signatures"] = list(sctx.spawned_signatures)
     except Exception as exc:
         ck("v442.no_exception", False, f"{type(exc).__name__}: {exc}")
+
+    # ── 10) V4.4.3 P0 消除循环误报 + P1 堵「完成≠正确」（契约 §2/§3）──
+    try:
+        import agent.runtime as _rt
+        from agent.runtime import EvalRuleGovernor
+
+        # P0：子闸阈值与主闸同量级（不再用 3/10/40/60 误伤正常改造）
+        ck("v443.eval_thresholds_relaxed",
+           _rt.EVAL_RULE_DUP_STREAK == 20 and _rt.EVAL_RULE_SOFT_STREAK == 50
+           and _rt.EVAL_RULE_HARD_STREAK == 200 and _rt.EVAL_RULE_TOTAL_QUOTA == 240
+           and _rt.VALIDATE_LOOP_THRESHOLD == 20,
+           (_rt.EVAL_RULE_DUP_STREAK, _rt.EVAL_RULE_SOFT_STREAK,
+            _rt.EVAL_RULE_HARD_STREAK, _rt.EVAL_RULE_TOTAL_QUOTA,
+            _rt.VALIDATE_LOOP_THRESHOLD))
+        ck("v443.dup_below_soft", _rt.EVAL_RULE_DUP_STREAK < _rt.EVAL_RULE_SOFT_STREAK)
+        # 第 3 次同参求值不再被判重复（旧阈值 3 会短路）——正常改造不被误伤
+        _g = EvalRuleGovernor()
+        _same = {"expr": {"var": "p"}}
+        for _i in range(3):
+            _r = _g.after(_same, _g.before(_same) or json.dumps(
+                {"ok": True, "value": 1}))
+        ck("v443.no_false_dup_at_3", "duplicate" not in json.loads(_r) and _g.dup_streak == 3,
+           _r)
+
+        # P1：语义致命错误追踪（报出置位 / duplicate 不清除 / 真成功清除 / 非 eval 不动）
+        _ar = _rt.AgentRuntime()
+        _ar.unresolved_semantic = ""
+        _ar._track_semantic_error("eval_rule", json.dumps(
+            {"ok": False, "error": "[E_REF_UNRESOLVED] var 4 不存在"}))
+        ck("v443.semantic_set_on_ref", "E_REF_UNRESOLVED" in _ar.unresolved_semantic,
+           _ar.unresolved_semantic)
+        _ar._track_semantic_error("eval_rule", json.dumps(
+            {"ok": True, "duplicate": True, "value": 1}))
+        ck("v443.semantic_not_cleared_by_dup", bool(_ar.unresolved_semantic))
+        _ar._track_semantic_error("patch_rules", "OK")
+        ck("v443.semantic_not_cleared_by_write", bool(_ar.unresolved_semantic))
+        _ar._track_semantic_error("eval_rule", json.dumps({"ok": True, "value": 42}))
+        ck("v443.semantic_cleared_on_success", _ar.unresolved_semantic == "",
+           _ar.unresolved_semantic)
+        _ar._track_semantic_error("eval_rule", json.dumps(
+            {"ok": False, "error": "[E_PRIMITIVE_UNKNOWN] bind"}))
+        ck("v443.semantic_set_on_primitive", "E_PRIMITIVE_UNKNOWN" in _ar.unresolved_semantic,
+           _ar.unresolved_semantic)
+        ck("v443.prompt_semantic_gate",
+           "E_REF_UNRESOLVED" in PM.SYSTEM_CORE and "自称完成不算数" in PM.SYSTEM_CORE)
+        stats["v443_eval_thresholds"] = [_rt.EVAL_RULE_DUP_STREAK,
+                                         _rt.EVAL_RULE_SOFT_STREAK,
+                                         _rt.EVAL_RULE_HARD_STREAK,
+                                         _rt.EVAL_RULE_TOTAL_QUOTA]
+    except Exception as exc:
+        ck("v443.no_exception", False, f"{type(exc).__name__}: {exc}")
 
     stats["errors"] = len(errors)
     print(json.dumps({"ok": not errors, "errors": errors, "warnings": [],
