@@ -515,6 +515,42 @@ plan-nine-dimension-diff / semantics-reskin-detection），别只换棋子/走�
 本轮若附有【上一轮留下的笔记】，先读它建立方向感，但字段取值以 game.json 现状为准。"""
 
 
+def scale_protocol(estimate) -> str:
+    """按任务规模分档的执行协议（V4.4.6）。
+
+    接受 ComplexityEstimate 或 tier 字符串。small 档返回空串，维持既有快约束；
+    medium / large / overhaul 返回对应执行节奏的正向要求，由主循环注入 user 侧。
+    """
+    tier = getattr(estimate, "tier", None)
+    if tier is None:
+        tier = estimate if isinstance(estimate, str) else "small"
+    if tier not in ("medium", "large", "overhaul"):
+        return ""
+    score = getattr(estimate, "score", 0)
+    budget = getattr(estimate, "budget", None)
+    cap = (f"本轮预算上限 {int(budget.hard_budget)} 秒 / {budget.max_steps} 步，"
+           f"eval_rule 配额 {budget.eval_quota} 次。" if budget is not None else "")
+    head = f"【本轮执行节奏 · {tier} 档（复杂度 {score}）】{cap}"
+    if tier == "medium":
+        body = ("按分区定位现状并列出受影响分区与依赖关系，用 patch_rules 依次落点；"
+                "compile_rules 通过后，用 eval_rule 抽查关键 def 与开局动作，"
+                "确认非退化值后 finish。")
+    elif tier == "large":
+        body = ("先完成语义消歧与分区设计：列出 board / pieces / turn / goal / effects / defs "
+                "中涉及的分区、各自的落点与相互影响；随后按互不重叠分区用 spawn_workers "
+                "分工施工，每个任务附 impacts 影响面清单与 scope 作用域结论；集成回报后 "
+                "compile_rules，用 eval_rule 覆盖关键 def、开局动作与胜负条件（apply_action "
+                "实走 ended + 正确 winner），确认无残留语义错误后 finish。")
+    else:
+        body = ("先完成语义消歧、结构体检与全分区设计：逐维确认新玩法的棋盘几何、信息可见性、"
+                "阶段、行动方式、判定、胜负、特殊格、名册与节奏分别落到 board.topology / "
+                "board.visual / pieces / turn / goal / effects / ai / defs；再按互不重叠分区"
+                "拆 2–4 个工人用 spawn_workers 并行施工，每任务带 impacts 与 scope；"
+                "集成回报后逐段 compile_rules，用 eval_rule 覆盖关键 def、开局动作、"
+                "胜负条件与终局结算，确认无残留语义错误后带 game 参数 finish。")
+    return head + "\n" + body
+
+
 # ══════════════════════════════════════════════════════════════════
 # 上下文笔记机制（工程侧负责存储与生命周期；本文件只出文本）
 #

@@ -22,6 +22,7 @@ import os
 import sys
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -386,6 +387,8 @@ def t_budget_exhausted_no_publish():
     rt.AgentRuntime._publish = fake_pub
     rt.MAX_ORCH_STEPS = 1
     ar = rt.AgentRuntime()
+    # V4.4.6：主循环上界由 budget_policy.max_steps 动态判定，注入 1 步验预算耗尽
+    ar.budget_policy = replace(ar.budget_policy, max_steps=1)
     ar.started_at = time.time()
     ar.deadline = time.time() + 100      # 模拟步数耗尽（非时间到）
     try:
@@ -924,10 +927,14 @@ def t_loop_guard():
           g3.before("read_file", {"path": "games/xiangqi/other.json"}) is None)
     check("loop.dup_different_tool_ok",
           g3.before("grep", dict(args)) is None)
-    # 推进动作清零计数
+    # 推进动作清零计数（V4.4.6：不同参数/换工具只读 = 实质进展，清零无进展连击并递增 epoch）
     g3.on_progress("patch_rules")
+    epoch_before = g3.epoch
     check("loop.dup_reset_by_progress",
-          g3.before("read_file", args) is None and g3.epoch == 1, g3.epoch)
+          g3.before("read_file", args) is None
+          and g3.no_progress_streak == 1
+          and g3.epoch == epoch_before + 1 and g3.epoch > 1,
+          (g3.no_progress_streak, g3.epoch, epoch_before))
 
     # 3) 唯一硬闸：同 key 199 次不 abort、第 200 次 abort
     gh = LoopGuard()
@@ -1169,6 +1176,10 @@ def t_loop_guard_main_loop():
         if max_steps:
             rt.MAX_ORCH_STEPS = max_steps
         ar = rt.AgentRuntime()
+        # V4.4.6：主循环上界由 budget_policy.max_steps 动态判定，同步注入小步数
+        orig_budget_policy = getattr(ar, "budget_policy", None)
+        if max_steps:
+            ar.budget_policy = replace(ar.budget_policy, max_steps=max_steps)
         # 注入低阈 guard 验主循环 abort 路径（200 边界已在 t_loop_guard 验证）
         if dup_limit is not None:
             ar._loop_guard = LoopGuard(dup_limit_high=dup_limit)
@@ -1179,6 +1190,10 @@ def t_loop_guard_main_loop():
         finally:
             (rt.create_build, rt.AgentRuntime._chat, rt.run_validation,
              rt.AgentRuntime._publish, rt.dispatch, rt.MAX_ORCH_STEPS) = orig
+            if orig_budget_policy is None:
+                del ar.budget_policy
+            else:
+                ar.budget_policy = orig_budget_policy
         return ar, counters
 
     # ① 同 key 完全重复调用：注入阈值 6 → 第 6 次 abort（不再有 50 次只读软/硬截停）
@@ -1311,6 +1326,7 @@ def t_loop_guard_v411():
       ⑦ 留痕与文案、快照新字段与 recent_jobs 旧字段兼容。
     """
     import agent.runtime as rt
+    from agent.complexity import policy_for_tier
     from agent.runtime import LoopGuard
     from agent.workspace import Build, _hash_tree
 
@@ -1409,8 +1425,10 @@ def t_loop_guard_v411():
     finally:
         rt.dispatch = orig_disp
     (s_reads, e_reads, s_fail, e_fail, s_ok, e_ok) = _pumped
+    # V4.4.6：首次只读调用在 before() 即记一次进展（_last_ro_key 初始为空），
+    # 后续 9 次同参不递增；失败写不清 epoch，成功写 after_tool→on_progress 递增。
     check("loop411.write_call_clears_counts_regardless_of_result",
-          s_reads == 10 and e_reads == 0 and s_fail == 0
+          s_reads == 10 and e_reads == 1 and s_fail == 0
           and e_fail == e_reads and s_ok == 0 and e_ok == e_reads + 1,
           (s_reads, e_reads, s_fail, e_fail, s_ok, e_ok))
 
@@ -1519,6 +1537,11 @@ def t_loop_guard_v411():
         rt.dispatch = counting_dispatch
         rt.MAX_ORCH_STEPS = max_steps
         ar_j = rt.AgentRuntime()
+        # V4.4.6：主循环上界由 budget_policy.max_steps 动态判定，注入点须同步跟上
+        orig_budget_policy = getattr(ar_j, "budget_policy", None)
+        ar_j.budget_policy = replace(
+            orig_budget_policy if orig_budget_policy is not None
+            else policy_for_tier("small"), max_steps=max_steps)
         ar_j.started_at = time.time()
         ar_j.deadline = time.time() + 100
         try:
@@ -1526,6 +1549,10 @@ def t_loop_guard_v411():
         finally:
             (rt.create_build, rt.AgentRuntime._chat, rt.run_validation,
              rt.AgentRuntime._publish, rt.dispatch, rt.MAX_ORCH_STEPS) = orig
+            if orig_budget_policy is None:
+                del ar_j.budget_policy
+            else:
+                ar_j.budget_policy = orig_budget_policy
         return ar_j, counters, hints
 
     def script_patch_fail(i):

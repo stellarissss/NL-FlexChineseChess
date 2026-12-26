@@ -972,20 +972,21 @@ def _unit_main() -> int:
        and "when 条件；一句核心技巧要点" in _mentry.group(2),
        _mentry.groups() if _mentry else None)
 
-    # ── 7) V4.4.5 版本四处同步（契约 §4）──
+    # ── 7) V4.4.6 版本四处同步（契约 §5）──
     try:
         _main_src = (Path(root) / "main.py").read_text(encoding="utf-8")
         _html_src = (Path(root) / "static/index.html").read_text(encoding="utf-8")
         _js_src = (Path(root) / "static/app.js").read_text(encoding="utf-8")
-        ck("v445.version_main", 'APP_VERSION = "4.4.5"' in _main_src)
-        ck("v445.version_html_title", "v4.4.5" in _html_src)
-        ck("v445.version_html_footer", "v4.4.5 · agent driven" in _html_src)
-        ck("v445.version_js", "<b>v4.4.5</b>" in _js_src)
-        ck("v445.version_no_stale",
-           all(_v not in _s for _v in ("4.4.4", "4.4.3", "4.4.2", "4.4.1", "4.4.0", "4.3.0")
+        ck("v446.version_main", 'APP_VERSION = "4.4.6"' in _main_src)
+        ck("v446.version_html_title", "v4.4.6" in _html_src)
+        ck("v446.version_html_footer", "v4.4.6 · agent driven" in _html_src)
+        ck("v446.version_js", "<b>v4.4.6</b>" in _js_src)
+        ck("v446.version_no_stale",
+           all(_v not in _s for _v in ("4.4.5", "4.4.4", "4.4.3", "4.4.2", "4.4.1",
+                                       "4.4.0", "4.3.0")
                for _s in (_main_src, _html_src, _js_src)))
     except Exception as exc:
-        ck("v445.version_read", False, f"{type(exc).__name__}: {exc}")
+        ck("v446.version_read", False, f"{type(exc).__name__}: {exc}")
 
     # ── 8) V4.4.1 强提示：随 n 分级 / 无诱导词 / 阈值不降 / 自由度不变（契约 §2）──
     n4, n10, n50 = loop_dup_notice(4), loop_dup_notice(10), loop_dup_notice(50)
@@ -1280,6 +1281,184 @@ def _unit_main() -> int:
            "finish 门禁三码不全")
     except Exception as exc:
         ck("v445.no_exception", False, f"{type(exc).__name__}: {exc}")
+
+    # ── 12) V4.4.6 回归：分档 / 升档 / 进展感知 / 缓存失效 / 双重护栏 / 草稿 / 分档协议 ──
+    try:
+        from agent.complexity import (BudgetPolicy, ComplexityEstimate,
+                                      DUP_LIMIT_BY_TIER, TIER_INDEX,
+                                      dup_limit_for_tier, escalate,
+                                      estimate_complexity, policy_for_tier)
+        from agent.runtime import (clear_resume_draft, find_resume_draft,
+                                   save_staging_draft)
+        import shutil
+
+        _v446_game = json.loads(
+            (Path(root) / "games/xiangqi/game.json").read_text(encoding="utf-8"))
+        _v446_cmds = (
+            "把红方兵改名为超级兵",
+            "棋盘改19×19",
+            "把象棋改成飞行棋",
+            "把象棋改成军棋，要包含所有棋子走法和吃子规则",
+        )
+        _v446_est = [estimate_complexity(c, {}, _v446_game) for c in _v446_cmds]
+        _v446_tiers = [e.tier for e in _v446_est]
+        stats["v446_complexity_tier"] = _v446_tiers
+        stats["v446_complexity_score"] = [e.score for e in _v446_est]
+
+        # A：分档 + 可解释信号 + 四档 BudgetPolicy 契约
+        ck("v446.tier_small", _v446_tiers[0] == "small", _v446_tiers)
+        ck("v446.tier_board", _v446_tiers[1] in ("small", "medium"), _v446_tiers)
+        ck("v446.tier_convert", _v446_tiers[2] in ("large", "overhaul")
+           and TIER_INDEX[_v446_tiers[2]] > TIER_INDEX["small"], _v446_tiers)
+        ck("v446.tier_overhaul", _v446_tiers[3] == "overhaul", _v446_tiers)
+        ck("v446.signals_explainable",
+           all(isinstance(e.signals, list) and e.signals
+               and all(isinstance(s, dict) and {"name", "weight", "detail"} <= set(s)
+                       and isinstance(s["weight"], int) and isinstance(s["detail"], str)
+                       for s in e.signals)
+               for e in _v446_est), [e.signals for e in _v446_est])
+        _v446_small_p = policy_for_tier("small")
+        _v446_overhaul_p = policy_for_tier("overhaul")
+        ck("v446.budget_small_baseline",
+           isinstance(_v446_small_p, BudgetPolicy)
+           and (_v446_small_p.hard_budget, _v446_small_p.max_steps,
+                _v446_small_p.eval_quota, _v446_small_p.max_worker_steps,
+                _v446_small_p.max_workers) == (360, 300, 240, 12, 4)
+           and _v446_small_p.tier == "small", _v446_small_p)
+        ck("v446.budget_overhaul",
+           isinstance(_v446_overhaul_p, BudgetPolicy)
+           and (_v446_overhaul_p.hard_budget, _v446_overhaul_p.max_steps,
+                _v446_overhaul_p.eval_quota, _v446_overhaul_p.max_worker_steps,
+                _v446_overhaul_p.max_workers) == (900, 750, 600, 24, 4)
+           and _v446_overhaul_p.tier == "overhaul", _v446_overhaul_p)
+        _v446_policies = [policy_for_tier(t)
+                          for t in ("small", "medium", "large", "overhaul")]
+        ck("v446.budget_matches_tier",
+           all(isinstance(e.budget, BudgetPolicy)
+               and e.budget == policy_for_tier(e.tier) for e in _v446_est))
+        ck("v446.budget_monotonic",
+           all(a.hard_budget <= b.hard_budget and a.max_steps <= b.max_steps
+               and a.eval_quota <= b.eval_quota
+               and a.max_worker_steps <= b.max_worker_steps
+               for a, b in zip(_v446_policies, _v446_policies[1:])),
+           _v446_policies)
+
+        # B：单调升档 + 零写入不回退 + dup_limit 单调不降
+        _v446_esc = escalate(_v446_est[0], {"changed_files": 40, "touched_sections": 6,
+                                            "defs_delta": 30, "spawn_count": 3})
+        stats["v446_escalated_tier"] = _v446_esc.tier
+        ck("v446.escalate_up", TIER_INDEX[_v446_esc.tier] > TIER_INDEX["small"], _v446_esc)
+        _v446_no_back = escalate(ComplexityEstimate(tier=_v446_esc.tier, score=100,
+                                                    budget=_v446_esc), {})
+        ck("v446.escalate_no_regress", _v446_no_back == _v446_esc, _v446_no_back)
+        _v446_limits = [dup_limit_for_tier(t)
+                        for t in ("small", "medium", "large", "overhaul")]
+        stats["v446_dup_limits"] = _v446_limits
+        ck("v446.dup_limit_monotonic",
+           _v446_limits == [200, 240, 320, 400]
+           and all(x <= y for x, y in zip(_v446_limits, _v446_limits[1:]))
+           and DUP_LIMIT_BY_TIER["small"] == 200
+           and dup_limit_for_tier("unknown") == 200, _v446_limits)
+
+        # C：进展感知三态（30 次不 abort / 200 次零进展 abort / 写后清零再 50 次不 abort）
+        _v446_key = {"path": "games/xiangqi/game.json"}
+        _g30 = LoopGuard()
+        for _ in range(30):
+            _g30.before("read_file", _v446_key)
+        _s30 = _g30.snapshot()
+        ck("v446.progress_30_not_aborted", not _g30.should_abort(), _g30.abort_reason)
+        ck("v446.snapshot_new_fields",
+           "no_progress_streak" in _s30 and "progress_epoch" in _s30
+           and "readonly_total" in _s30 and "loop_dup_limit_high" in _s30
+           and "dup_blocked" in _s30 and "aborted" in _s30
+           and _s30["no_progress_streak"] == 30 and _s30["progress_epoch"] >= 1, _s30)
+        _g200 = LoopGuard()
+        for _ in range(200):
+            _g200.before("read_file", _v446_key)
+        ck("v446.progress_200_aborted", _g200.should_abort(), _g200.abort_reason)
+        _gwrite = LoopGuard()
+        for _ in range(50):
+            _gwrite.before("read_file", _v446_key)
+        _gwrite.after_tool("write_file", _v446_key, "OK 已写入")
+        ck("v446.progress_write_resets", _gwrite.no_progress_streak == 0
+           and _gwrite.progress_epoch >= 1, _gwrite.snapshot())
+        for _ in range(50):
+            _gwrite.before("read_file", _v446_key)
+        ck("v446.progress_after_write_50_no_abort",
+           not _gwrite.should_abort() and _gwrite.no_progress_streak == 50,
+           _gwrite.snapshot())
+
+        # D：缓存写后失效（on_progress / after_tool 成功分支）
+        _gcache = LoopGuard()
+        _gcache.after("read_file", _v446_key, '{"ok":true}')
+        ck("v446.cache_populated", len(_gcache._cache) > 0, _gcache._cache)
+        _gcache.on_progress()
+        ck("v446.cache_invalidated_on_progress",
+           len(_gcache._cache) == 0 and _gcache._cache_bytes == 0, _gcache._cache)
+        _gcache.after("read_file", _v446_key, '{"ok":true}')
+        _gcache.after_tool("write_file", _v446_key, "OK")
+        ck("v446.cache_invalidated_on_write", len(_gcache._cache) == 0, _gcache._cache)
+
+        # E：eval_rule 双重护栏统一（关闭第 4 次缓存短路；写工具永不 abort）
+        _geval = LoopGuard()
+        _geval.after("eval_rule", {"expr": "E"}, '{"ok":true,"value":1}')
+        _eval_rets = [_geval.before("eval_rule", {"expr": "E"}, cache_shortcut=False)
+                      for _ in range(10)]
+        ck("v446.eval_no_cache_shortcut",
+           all(r is None for r in _eval_rets) and _geval.dup_blocked == 0
+           and len(_geval._cache) > 0, _eval_rets)
+        for _ in range(10):
+            _geval.before("write_file", {"path": "x"})
+        ck("v446.eval_write_never_aborted",
+           _geval.aborted is False and _geval.dup_blocked == 0,
+           (_geval.aborted, _geval.dup_blocked))
+
+        # F：草稿留存可续跑（staging 隔离 + meta.json + path + clear）
+        _v446_stage = Path(tempfile.mkdtemp(prefix="v446-unit-stage-"))
+        _v446_broot = Path(tempfile.mkdtemp(prefix="v446-unit-build-"))
+        try:
+            (_v446_broot / "games" / "xiangqi").mkdir(parents=True, exist_ok=True)
+            (_v446_broot / "games" / "xiangqi" / "game.json").write_text(
+                json.dumps(_v446_game, ensure_ascii=False), encoding="utf-8")
+            _dst = save_staging_draft(_v446_broot, job_id="v446-job",
+                                      game_id="xiangqi", command="草稿续跑单测",
+                                      state="error", error="unit-test",
+                                      staging_dir=_v446_stage)
+            _meta_p = _v446_stage / "v446-job" / "meta.json"
+            ck("v446.draft_meta_exists", _dst is not None and _meta_p.is_file(), _dst)
+            _draft = find_resume_draft("xiangqi", staging_dir=_v446_stage)
+            stats["v446_resume_draft_found"] = bool(_draft and _draft.get("path"))
+            ck("v446.draft_resume_found",
+               isinstance(_draft, dict)
+               and _draft.get("path") == str(_v446_stage / "v446-job")
+               and (Path(_draft["path"]) / "games" / "xiangqi" / "game.json").is_file()
+               and _draft.get("game_id") == "xiangqi" and _draft.get("state") == "error",
+               _draft)
+            ck("v446.draft_other_game_ignored",
+               find_resume_draft("other_game", staging_dir=_v446_stage) is None)
+            clear_resume_draft("v446-job", staging_dir=_v446_stage)
+            ck("v446.draft_cleared",
+               find_resume_draft("xiangqi", staging_dir=_v446_stage) is None)
+        finally:
+            shutil.rmtree(_v446_stage, ignore_errors=True)
+            shutil.rmtree(_v446_broot, ignore_errors=True)
+
+        # G：提示词按规模分档
+        _p_small = PM.scale_protocol("small")
+        _p_large = PM.scale_protocol("large")
+        _p_over = PM.scale_protocol("overhaul")
+        stats["v446_scale_protocol_len"] = [len(_p_small), len(_p_large), len(_p_over)]
+        ck("v446.scale_small_empty", _p_small == "", _p_small)
+        ck("v446.scale_overhaul_positive",
+           bool(_p_over) and "spawn_workers" in _p_over and " impacts " in _p_over
+           and "compile_rules" in _p_over and "finish" in _p_over, _p_over[:120])
+        ck("v446.scale_large_positive",
+           bool(_p_large) and "spawn_workers" in _p_large, _p_large[:120])
+        ck("v446.scale_protocol_accepts_estimate",
+           PM.scale_protocol(_v446_est[0]) == "" and bool(PM.scale_protocol(_v446_est[3])),
+           "estimate input")
+    except Exception as exc:
+        ck("v446.no_exception", False, f"{type(exc).__name__}: {exc}")
 
     stats["errors"] = len(errors)
     print(json.dumps({"ok": not errors, "errors": errors, "warnings": [],

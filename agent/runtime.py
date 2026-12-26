@@ -5,13 +5,18 @@ import asyncio
 import copy
 import json
 import os
+import shutil
 import time
 import traceback
 from collections import OrderedDict
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agent import prompts
 from agent import context_notes
+from agent.complexity import (BudgetPolicy, ComplexityEstimate,
+                              dup_limit_for_tier, escalate, estimate_complexity,
+                              policy_for_tier)
 from agent.llm import CLIENT, LLMError
 from agent.tools import TOOLS, FastPathState, ToolContext, dispatch, is_fast_path
 from agent.validate import (alive_type_counts, check_engine,
@@ -49,6 +54,18 @@ MAX_ORCH_STEPS = 300         # 步数护栏：历史实测时间预算才是真�
                              # （HARD_BUDGET=360 / RESERVE_FOR_DELIVERY=22）保持不变。
 MAX_WORKER_STEPS = 12
 MAX_WORKERS = 4
+
+# V4.4.6：复杂度动态预算的绝对上限与草稿留存目录（只进 staging，绝不碰 active）。
+ABSOLUTE_MAX_BUDGET = 1200.0    # 运行时升档后也不得超过此绝对上限，防挂死
+ABSOLUTE_MAX_ORCH_STEPS = 2500  # 主循环遍历上界，实际步数由 self.budget_policy.max_steps 动态判定
+STAGING_DIR = paths.RUNTIME_DIR / "staging"
+STAGING_KEEP = 2                # 只保留最近 2 份未完草稿
+RESUME_HINT_TMPL = (
+    "【草稿已继承，可续跑】检测到同一棋种上一次未发布的改造草稿（job={job_id}，"
+    "原因：{state}）。本轮新构建已自动继承该草稿的 games/ 与 static/ 资产，"
+    "core/agent/main.py 仍来自应用根目录；请直接核对当前 build 现状并继续完成改造，"
+    "无需（也无法）访问 staging 目录。若本轮指令与草稿无关或已完成，忽略本提示即可。"
+)
 
 # v3：get_rules_section / list_primitives 为纯读工具，可并发；
 # compile_rules 会写 ctx.last_compile_ok（门禁态），保持串行，不并入此集合。
@@ -384,6 +401,11 @@ class LoopGuard:
         self.dup_blocked = 0          # 命中「缓存 + notice」短路的次数（非 abort）
         self.dup_streak_max = 0       # 本 job 同一 key 连续调用峰值
         self.current_key = ""
+        # V4.4.6 进展感知：自上次实质进展以来「无进展」的只读重复次数。
+        # 实质进展（写成功/编译成功/换参数只读/新表达式求值/spawn 成功）清零并递增 epoch。
+        self.no_progress_streak = 0
+        self.progress_epoch = 0
+        self._last_ro_key = ""
         # 下面字段只用于可观测兼容，不再参与任何截停判定（保持旧快照结构）。
         self.readonly_streak = 0
         self.readonly_max_streak = 0
@@ -419,10 +441,15 @@ class LoopGuard:
         return ""
 
     # ── 计数清零（不同参数 / 写工具 / 编译成功）──
-    def _clear_counts(self) -> None:
+    def _clear_counts(self, clear_cache: bool = True) -> None:
+        """清零重复计数；默认同时失效只读结果缓存（写后不得再读旧值）。"""
         self._counts.clear()
+        if clear_cache:
+            self._cache.clear()
+            self._cache_bytes = 0
         self.current_key = ""
         self.readonly_streak = 0
+        self._last_ro_key = ""
 
     def _dup_payload(self, key: str, n: int) -> str:
         cached = self._cache.get(key)
@@ -471,8 +498,20 @@ class LoopGuard:
             self._cache_bytes -= len(old)
 
     # ── 拦截 / 记录 ──
-    def before(self, name: str, args: Optional[Dict[str, Any]] = None) -> Optional[str]:
-        """所有工具调用前调用。只读完全重复才可能返回非 None（缓存 / 200 次 abort）。"""
+    def before(self, name: str, args: Optional[Dict[str, Any]] = None,
+               cache_shortcut: bool = True) -> Optional[str]:
+        """所有工具调用前调用。只读完全重复才可能返回非 None（缓存 / 进展感知硬闸）。
+
+        V4.4.6 进展感知：
+          · 不同参数的只读调用视为实质进展 → on_progress(clear_cache=False)，
+            清零 no_progress_streak、递增 progress_epoch；
+          · 同 key 只读重复且自上次实质进展以来无进展 → no_progress_streak += 1；
+          · 硬闸 = 同 key 连续重复且 no_progress_streak ≥ dup_limit_high
+            （默认 200，复杂任务按档放宽到 240/320/400）：真卡死照拦，
+            每轮有写入/编译/换参数的复杂任务不误拦；
+          · cache_shortcut=False（eval_rule 专属）：只保留进展计数与硬闸兜底，
+            不做第 4 次缓存短路，以免屏蔽 EvalRuleGovernor 的配额判定。
+        """
         self.last_action = ""
         key = loop_call_key(name, args)
         self.current_key = key
@@ -483,6 +522,11 @@ class LoopGuard:
             if name not in LOOP_CHECK_TOOLS:
                 self._clear_counts()
             return None
+        # 不同参数只读 = 新信息 = 实质进展（不清缓存：纯读换参不构成写后失效）
+        # 注意顺序：on_progress 会重置 _last_ro_key，必须先归零再记本轮新 key。
+        if key != self._last_ro_key:
+            self.on_progress(clear_cache=False)
+            self._last_ro_key = key
         n = self._counts.get(key, 0) + 1
         self._counts[key] = n
         while len(self._counts) > LOOP_KEYS_MAX:
@@ -493,14 +537,16 @@ class LoopGuard:
             self.readonly_max_streak = n
         if n > self.dup_streak_max:
             self.dup_streak_max = n
-        # 唯一硬闸：同一 key 连续 200 次
-        if n >= self.dup_limit_high:
+        # 同 key 重复且自上次实质进展以来无新信息 → 累加无进展计数
+        self.no_progress_streak = n if n == 1 else self.no_progress_streak + 1
+        # 唯一硬闸：同 key 连续重复且无实质进展达阈值（默认 200）
+        if n >= self.dup_limit_high and self.no_progress_streak >= self.dup_limit_high:
             self.aborted = True
             self.abort_reason = LOOP_ABORT_DUP_MSG.format(n=n)
             self.last_action = "abort"
             return self._abort_payload(n)
-        # 第 4 次起：缓存短路，省 token，但不 abort、不阻断
-        if n >= LOOP_DUP_NOTICE_FROM:
+        # 第 4 次起：缓存短路，省 token，但不 abort、不阻断（eval_rule 关闭此短路）
+        if cache_shortcut and n >= LOOP_DUP_NOTICE_FROM:
             self.dup_blocked += 1
             self.last_action = "dup"
             return self._dup_payload(key, n)
@@ -523,11 +569,17 @@ class LoopGuard:
         self.epoch += 1
         self.last_action = ""
 
-    def on_progress(self, name: str = "") -> None:
-        """成功推进后：清零计数（写成功 / 编译成功都走这里）。"""
-        self._clear_counts()
+    def on_progress(self, name: str = "", clear_cache: bool = True) -> None:
+        """成功推进后：清零计数与无进展连击、递增 progress_epoch。
+
+        写工具 / 编译成功默认 clear_cache=True（写后只读缓存立即失效）；
+        不同参数的纯读调用传 clear_cache=False（仅记进展，不清缓存）。
+        """
+        self._clear_counts(clear_cache=clear_cache)
         self.blocked_steps = 0
         self.no_tool_streak = 0
+        self.no_progress_streak = 0
+        self.progress_epoch += 1
         self.epoch += 1
         self.last_action = ""
         self.last_notice = ""
@@ -582,10 +634,94 @@ class LoopGuard:
             # V4.3.0 精确闸自身状态
             "loop_dup_limit_high": self.dup_limit_high,
             "dup_streak_max": self.dup_streak_max,
+            # V4.4.6 进展感知状态（旧字段全保留，新增两字段向后兼容）
+            "no_progress_streak": self.no_progress_streak,
+            "progress_epoch": self.progress_epoch,
         }
 
 class PublishError(RuntimeError):
     """发布后自检不通过 —— 已自动回滚，需要 Agent 继续修。"""
+
+
+# ── V4.4.6 草稿留存可续跑（staging 与 active 完全隔离）──
+def save_staging_draft(build_root: Path, *, job_id: str, game_id: str,
+                       command: str, state: str, error: str = "",
+                       staging_dir: Optional[Path] = None) -> Optional[Path]:
+    """把未发布 build 复制到 staging/<job_id>/ 并写 meta.json；只留最近 STAGING_KEEP 份。
+
+    纯文件操作，绝不调用 promote / write_active，线上 active 不受任何影响。
+    staging_dir 可注入以便单测隔离。
+    """
+    base = staging_dir if staging_dir is not None else STAGING_DIR
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        dst = base / str(job_id)
+        if dst.exists():
+            shutil.rmtree(dst, ignore_errors=True)
+        shutil.copytree(build_root, dst, ignore=shutil.ignore_patterns(
+            "__pycache__", "*.pyc", "runtime", ".git"))
+        meta = {"job_id": str(job_id), "command": command, "game_id": game_id,
+                "state": state, "error": error, "ts": time.time()}
+        (dst / "meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        dirs = sorted((p for p in base.iterdir()
+                       if p.is_dir() and (p / "meta.json").is_file()),
+                      key=lambda p: (p / "meta.json").stat().st_mtime, reverse=True)
+        for old in dirs[STAGING_KEEP:]:
+            shutil.rmtree(old, ignore_errors=True)
+        return dst
+    except Exception:
+        return None
+
+
+def find_resume_draft(game_id: str,
+                      staging_dir: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """查同 game_id 最近一份未完草稿 meta；无则返回 None。"""
+    base = staging_dir if staging_dir is not None else STAGING_DIR
+    if not base.is_dir():
+        return None
+    cands: List[Dict[str, Any]] = []
+    try:
+        for p in base.iterdir():
+            if not p.is_dir():
+                continue
+            try:
+                meta = json.loads((p / "meta.json").read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(meta, dict):
+                continue
+            if game_id and meta.get("game_id") != game_id:
+                continue
+            if meta.get("state") == "done":
+                continue
+            # 带上草稿目录路径（str）供 _run 起点选择与提示词使用；其余 meta 字段不变。
+            cands.append({**meta, "path": str(p)})
+    except Exception:
+        return None
+    if not cands:
+        return None
+    cands.sort(key=lambda m: float(m.get("ts") or 0), reverse=True)
+    return cands[0]
+
+
+def clear_resume_draft(job_id: str, staging_dir: Optional[Path] = None) -> None:
+    """成功 finish 后清理已续跑的 staging 目录。"""
+    base = staging_dir if staging_dir is not None else STAGING_DIR
+    if not job_id:
+        return
+    dst = base / str(job_id)
+    if dst.is_dir():
+        shutil.rmtree(dst, ignore_errors=True)
+
+
+def _current_game_json(session) -> Dict[str, Any]:
+    """读取当前 active 构建的 game.json 结构信号（失败退化为空 dict）。"""
+    try:
+        p = Path(session.build_dir) / "games" / str(session.game_id) / "game.json"
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
 
 
 class AgentRuntime:
@@ -628,6 +764,12 @@ class AgentRuntime:
         # ENG-P0-030（V4.1 反调用循环）：跨全部只读工具的循环护栏（每 job 独立重建）。
         self._loop_guard = LoopGuard()
         self.loop_stats: Dict[str, Any] = {}   # persist 时的 guard 快照（可观测性）
+        # V4.4.6：复杂度量化结果与动态预算策略（小改默认保持既有基线）
+        self.estimate: ComplexityEstimate = ComplexityEstimate(
+            tier="small", score=0, signals=[], budget=policy_for_tier("small"))
+        self.budget_policy: BudgetPolicy = policy_for_tier("small")
+        self.resume_hint: Optional[Dict[str, Any]] = None
+        self._resumed_job_id: str = ""
 
     # ── 事件 ──
     def emit(self, kind: str, text: str, detail: str = ""):
@@ -645,7 +787,8 @@ class AgentRuntime:
     def status(self, since: int = 0) -> Dict[str, Any]:
         now = time.time()
         elapsed = (now - self.started_at) if self.started_at else 0
-        remaining = max(0, HARD_BUDGET - elapsed) if self.state == "running" else 0
+        remaining = (max(0, self.budget_policy.hard_budget - elapsed)
+                     if self.state == "running" else 0)
         d = {
             "state": self.state,
             "job_id": self.job_id,
@@ -863,7 +1006,8 @@ class AgentRuntime:
         keys = ("readonly_streak", "readonly_max_streak", "readonly_total",
                 "dup_blocked", "hard_blocked", "soft_notices", "blocked_steps",
                 "aborted", "abort_reason", "no_tool_streak",
-                "repeat_blocked", "stale_calls", "stale_aborted")
+                "repeat_blocked", "stale_calls", "stale_aborted",
+                "no_progress_streak", "progress_epoch")
         return {k: lg.get(k) for k in keys if k in lg}
 
     @staticmethod
@@ -969,11 +1113,36 @@ class AgentRuntime:
         self.deadline = self.started_at + HARD_BUDGET
         self.game_id = session.game_id
         self._session = session  # D1/D4：供 worker ctx 注入活局快照与指令关键词
+        # V4.4.6：复杂度量化 → 动态预算 + 进展感知硬闸阈值
+        try:
+            self.estimate = estimate_complexity(
+                command, session.meta(), _current_game_json(session))
+        except Exception:
+            self.estimate = ComplexityEstimate(
+                tier="small", score=0, signals=[], budget=policy_for_tier("small"))
+        self.budget_policy = self.estimate.budget
+        self.deadline = self.started_at + self.budget_policy.hard_budget
+        self._loop_guard = LoopGuard(
+            dup_limit_high=dup_limit_for_tier(self.budget_policy.tier))
+        # V4.4.6：草稿留存可续跑（可选继承；无 staging 时完全照旧）
+        self.resume_hint = None
+        self._resumed_job_id = ""
+        try:
+            draft = find_resume_draft(self.game_id)
+            if draft:
+                self.resume_hint = draft
+                self._resumed_job_id = str(draft.get("job_id") or "")
+                self.emit("info", "检测到未完草稿，可基于草稿续跑",
+                          f"job={self._resumed_job_id}, tier={self.estimate.tier}")
+        except Exception:
+            pass
         self.emit("start", f"收到指令：{command}")
 
         self.task = asyncio.create_task(self._run(command, session))
         return {"success": True, "type": "started", "job_id": self.job_id,
-                "budget": HARD_BUDGET}
+                "budget": self.budget_policy.hard_budget,
+                "tier": self.estimate.tier,
+                "resume_job_id": self._resumed_job_id}
 
     def cancel(self):
         if self.task and not self.task.done():
@@ -981,11 +1150,67 @@ class AgentRuntime:
             self.state = "cancelled"
             self.emit("error", "已取消")
 
+    def _stash_draft(self, state: str) -> None:
+        """失败 / 超时 / 截停 / 取消：把未发布 build 留到 staging，绝不碰 active。"""
+        try:
+            if self.build is None:
+                return
+            save_staging_draft(self.build.root, job_id=self.job_id,
+                               game_id=self.game_id, command=self.command,
+                               state=state, error=self.error)
+        except Exception:
+            pass
+
+    def _maybe_escalate(self, ctx: ToolContext) -> None:
+        """写工具成功后按实际写入量单调升档；只放宽上限，不削弱任何门禁。"""
+        try:
+            changed = ctx.changed_files() or []
+            sections: set = set()
+            defs_delta = 0
+            for f in changed:
+                rel = str(f).split(" ")[0]
+                if "game.json" in rel:
+                    sections.add("game.json")
+                parts = rel.split("/")
+                if len(parts) >= 2:
+                    sections.add(parts[1] if parts[0] == "games" else parts[0])
+                if "defs" in rel:
+                    defs_delta += 1
+            summary = {
+                "changed_files": len(changed),
+                "touched_sections": len(sections),
+                "defs_delta": defs_delta,
+                "spawn_count": len(getattr(ctx, "spawned_signatures", []) or []),
+            }
+            cur_est = ComplexityEstimate(
+                tier=self.budget_policy.tier, score=self.estimate.score,
+                signals=self.estimate.signals, budget=self.budget_policy)
+            new_policy = escalate(cur_est, summary)
+            if new_policy.hard_budget > self.budget_policy.hard_budget:
+                self.budget_policy = new_policy
+                self.deadline = min(self.started_at + ABSOLUTE_MAX_BUDGET,
+                                    self.started_at + new_policy.hard_budget)
+                self._loop_guard.dup_limit_high = max(
+                    self._loop_guard.dup_limit_high,
+                    dup_limit_for_tier(new_policy.tier))
+                self.emit("info", f"实测写入量触发预算升档：{new_policy.tier}"
+                          f"（{new_policy.hard_budget:.0f}s / {new_policy.max_steps} 步）")
+        except Exception:
+            pass
+
     # ── 主流程 ──
     async def _run(self, command: str, session):
         t0 = time.time()
         try:
+            # V4.4.6：草稿续跑闭环——新 build 以草稿目录为起点，create_build 只从
+            # base_dir 取 games/ 与 static/，core/agent/main.py 恒取 APP_ROOT。
             base = session.build_dir
+            if self.resume_hint:
+                draft_dir = Path(self.resume_hint.get("path") or
+                                 (STAGING_DIR / str(self.resume_hint["job_id"])))
+                if draft_dir.is_dir() and (draft_dir / "games").is_dir():
+                    base = draft_dir
+                    self.emit("info", "已基于草稿续跑", str(draft_dir))
             self.emit("build", "复制当前版本，准备隔离工作区", base.name)
             self.build = create_build(base)
             # V3-06：主理人与所有工人共享同一份快速通道资格，工人写 .py /
@@ -1017,11 +1242,23 @@ class AgentRuntime:
                 {"role": "system", "content": prompts.system_prompt()},
                 {"role": "user", "content": context_notes.inject_into(hint, self.game_id)},
             ]
+            # V4.4.6：按复杂度分档注入执行协议（small 维持原快约束，不注入）
+            scale = prompts.scale_protocol(self.estimate)
+            if scale:
+                messages.append({"role": "user", "content": scale})
+            if self.resume_hint:
+                messages.append({"role": "user", "content": RESUME_HINT_TMPL.format(
+                    job_id=self.resume_hint.get("job_id", ""),
+                    state=self.resume_hint.get("state", ""))})
+            # V4.4.6：eval_rule 配额随复杂度档位动态确定
+            self._eval_guard = EvalRuleGovernor(quota=self.budget_policy.eval_quota)
             breaker = ValidateLoopBreaker()  # validate 死结软熔断（只注入引导，不硬拦）
-            # V4.3.0 反循环：唯一的极高位精确闸（同 key 连续 200 次才 abort）
+            # V4.4.6 进展感知精确闸：真卡死才 abort，有进展的复杂任务不误拦
             loop_guard = self._loop_guard
 
-            for step in range(MAX_ORCH_STEPS):
+            for step in range(ABSOLUTE_MAX_ORCH_STEPS):
+                if step >= self.budget_policy.max_steps:
+                    break
                 if time.time() > self.deadline - RESERVE_FOR_DELIVERY:
                     self.emit("warn", "接近时间上限，进入收口")
                     break
@@ -1074,6 +1311,12 @@ class AgentRuntime:
                         self.emit("tool", self._label(c), self._snippet(c))
                         r = await self._run_tool(ctx, c)
                         messages.append({"role": "tool", "tool_call_id": c["id"], "content": r})
+                        # V4.4.6：写工具成功后按实际写入量单调升档（只放宽上限）
+                        if (c["name"] not in READ_ONLY_TOOLS
+                                and c["name"] != "finish"
+                                and not r.startswith("ERROR")
+                                and not r.startswith("FAILED")):
+                            self._maybe_escalate(ctx)
                         if ctx.finished:
                             break
 
@@ -1099,7 +1342,9 @@ class AgentRuntime:
                 # 预算护栏（V4.4.0 契约 §3①）：本轮尚未成功派工 → 引导派工，而非
                 # 自己逐条 write_file 微调。触发条件从「未写文件」改为「未派工」：
                 # 写了文件不再让提示永久消失（dispatched 只在 spawn_workers 成功时置位）。
-                if not getattr(ctx, "dispatched", False) and step >= 3 and step % 2 == 1:
+                if (self.estimate.tier in ("small", "medium")
+                        and not getattr(ctx, "dispatched", False)
+                        and step >= 3 and step % 2 == 1):
                     messages.append({"role": "user", "content":
                                      "停止继续探索。多写点改造请立即用 spawn_workers 按分区/"
                                      "互不重叠文件派工分工，你只做消歧→拆分→集成→compile→finish；"
@@ -1107,16 +1352,18 @@ class AgentRuntime:
                                      "不需要再读平台源码。"})
 
             if not ctx.finished:
-                # V4.3.0：只有「同 key 连续 200 次」这一道硬闸会走到这里
+                # V4.4.6：进展感知硬闸（同 key 连续重复且零进展达阈值）才走到这里
                 if loop_guard.should_abort():
                     self.state = "error"
                     self.error = (loop_guard.abort_reason or LOOP_ABORT_DEFAULT_MSG)
                     self.emit("error", "检测到完全重复调用循环，已自动截停（本轮未发布）",
                               self.error)
                     self.finished_at = time.time()
+                    self._stash_draft("aborted")
                     return
                 over_time = time.time() > self.deadline - RESERVE_FOR_DELIVERY
-                reason = "时间预算用尽" if over_time else f"步数用尽（{MAX_ORCH_STEPS} 步）"
+                reason = ("时间预算用尽" if over_time
+                          else f"步数用尽（{self.budget_policy.max_steps} 步）")
                 # 默认不发布（ENG-P0-015）：步数/时间耗尽的「已交付当前进度」兜底发布
                 # 曾把没做完的版本以 job=done 发到线上并写上下文笔记（QA-LIVE-002 C1：
                 # 五子棋连五判胜未实现却「校验通过，已发布生效」）。现在一律不发布：
@@ -1126,20 +1373,26 @@ class AgentRuntime:
                               "本轮改动未发布，当前版本保持不变）")
                 self.emit("error", "预算耗尽，本轮改动未发布", self.error)
                 self.finished_at = time.time()
+                self._stash_draft("budget_exhausted")
                 return
 
             self.state = "done" if not self.error else "error"
             self.finished_at = time.time()
+            if self.state == "done" and self._resumed_job_id:
+                clear_resume_draft(self._resumed_job_id)
+                self._resumed_job_id = ""
             self.emit("done", self.summary or "改造完成",
                       f"耗时 {self.finished_at - self.started_at:.1f}s")
         except asyncio.CancelledError:
             self.state = "cancelled"
             self.emit("error", "任务已取消")
+            self._stash_draft("cancelled")
         except Exception as e:
             traceback.print_exc()
             self.state = "error"
             self.error = f"{type(e).__name__}: {e}"
             self.emit("error", "执行失败", self.error)
+            self._stash_draft("error")
         finally:
             self.finished_at = self.finished_at or time.time()
             self.persist()
@@ -1171,14 +1424,16 @@ class AgentRuntime:
                                 args: Dict[str, Any],
                                 eval_guard: Optional[EvalRuleGovernor] = None,
                                 loop_guard: Optional[LoopGuard] = None) -> str:
-        """工具分发的两道护栏（V4.3.0 契约 §4.4）：
+        """工具分发的两道护栏（V4.4.6 进展感知 + 双重护栏统一）：
 
-          · LoopGuard（跨全部工具）：唯一硬闸 = 同 key 连续 200 次；第 4 次起缓存
-            + notice（不阻断）；写工具 / 编译成功即清零；读工具同参数才计数；
-          · EvalRuleGovernor（只管 eval_rule）：连续自测 / 单 job 总配额 / 重复表达式。
+          · eval_rule 专属：先走 EvalRuleGovernor（dup/soft/hard/quota 统一口径），
+            再走 LoopGuard 的进展感知硬闸兜底；LoopGuard 对 eval_rule 关闭第 4 次
+            缓存短路，避免屏蔽配额判定，两者口径一致、不得互相屏蔽；
+          · 其它只读工具：LoopGuard 进展感知（不同参数=进展，同 key 零进展累加，
+            硬闸 ≥ dup_limit_high 才 abort；第 4 次起缓存 + notice，写后失效）；
+          · 推进类工具（write_file / patch_rules / edit_file / compile_rules /
+            validate / finish / spawn_workers …）**永不被拦** → 不会死锁。
 
-        推进类工具（write_file / patch_rules / edit_file / compile_rules / validate /
-        finish / spawn_workers …）**永不被 LoopGuard 拦** → 不会死锁。
         eval_guard / loop_guard 可显式传入（工人用各自独立实例，避免并发互相累加）；
         缺省用 self._eval_guard / self._loop_guard（兼容旧 2–3 参直调）。
         """
@@ -1186,37 +1441,37 @@ class AgentRuntime:
         eguard = eval_guard if eval_guard is not None else self._eval_guard
         args = args or {}
 
-        # ① V4.3.0 统一入口：只有「同 key 连续 200 次」会 abort；第 4 次起返回
-        #    缓存 + notice（不阻断）；写工具 / 检查工具永不在此被拦。
+        # ① eval_rule：先 EvalRuleGovernor，再 LoopGuard 硬闸兜底（口径统一）
+        if name == "eval_rule":
+            b_e = eguard.before(args)
+            if b_e is not None:
+                self.loop_stats["eval_guard_block"] = eguard.last_block
+                return b_e
+            b_l = lguard.before(name, args, cache_shortcut=False)
+            if b_l is not None:
+                if lguard.last_action == "abort":
+                    self.emit("warn", "完全重复调用循环，已自动截停", b_l[:160])
+                return b_l
+            r = await dispatch(ctx, name, args)
+            r = eguard.after(args, r)
+            if eguard.last_notice:
+                self.loop_stats["eval_guard_streak"] = eguard.streak
+            return lguard.after(name, args, r)
+
+        # ② 其它工具：LoopGuard 进展感知入口；写工具 / 检查工具永不在此被拦
         blocked = lguard.before(name, args)
         if blocked is not None:
-            # V4.4.3 P0：dup 软提示（第4次起的缓存+notice）不再 emit warn——这是
-            # 用户步骤流里 ⏳ 循环误报的主源。强提示仍随 blocked 返回给 Agent 自收敛。
-            # 真 abort（last_action=abort，200 次硬闸）极其罕见，仍保留 warn 亮出。
             if lguard.last_action == "abort":
                 self.emit("warn", "完全重复调用循环，已自动截停", blocked[:160])
             return blocked
 
         if name in READ_ONLY_TOOLS:
-            # ② eval_rule 再走自测收敛护栏（顺序：先 LoopGuard 后 eval 配额）
-            if name == "eval_rule":
-                b2 = eguard.before(args)
-                if b2 is not None:
-                    # V4.4.3 P0：eval_rule 拦截/连续自测不再 emit warn（循环误报源）。
-                    # 结构化提示仍随 b2/after 返回给 Agent 收敛，仅静默留痕供复盘。
-                    self.loop_stats["eval_guard_block"] = eguard.last_block
-                    return b2
-                r = await dispatch(ctx, name, args)
-                r = eguard.after(args, r)
-                if eguard.last_notice:
-                    self.loop_stats["eval_guard_streak"] = eguard.streak
-                return lguard.after(name, args, r)
             r = await dispatch(ctx, name, args)
             return lguard.after(name, args, r)
 
-        # ③ 写类 / 检查类：dispatch **之后** 再判定（V4.3.0）：
-        #    · 任意写工具调用、编译成功 → 清零重复计数（不同参数天然是不同 key）；
-        #    · 检查类成功 = 推进；EvalRuleGovernor.observe_other 保持旧语义。
+        # ③ 写类 / 检查类：dispatch **之后** 再判定：
+        #    · 写工具成功 / 编译成功 → on_progress 清零并失效只读缓存；
+        #    · EvalRuleGovernor.observe_other 保持旧语义（只读工具不清零连续计数）。
         r = await dispatch(ctx, name, args)
         lguard.after_tool(name, args, r)
         eguard.observe_other(name, getattr(ctx, "writes", None))
@@ -1244,13 +1499,14 @@ class AgentRuntime:
 
     # ── 工人 ──
     async def _spawn(self, tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        sem = asyncio.Semaphore(MAX_WORKERS)
+        max_workers = self.budget_policy.max_workers
+        sem = asyncio.Semaphore(max_workers)
 
         async def one(t: Dict[str, Any]) -> Dict[str, Any]:
             async with sem:
                 return await self._worker(t)
 
-        results = await asyncio.gather(*[one(t) for t in tasks[:MAX_WORKERS]],
+        results = await asyncio.gather(*[one(t) for t in tasks[:max_workers]],
                                        return_exceptions=True)
         out = []
         for t, r in zip(tasks, results):
@@ -1258,6 +1514,8 @@ class AgentRuntime:
                 out.append({"id": t.get("id"), "ok": False, "summary": f"{type(r).__name__}: {r}"})
             else:
                 out.append(r)
+        # spawn 成功 = 实质进展：清零无进展连击
+        self._loop_guard.on_progress("spawn_workers")
         return out
 
     async def _worker(self, task: Dict[str, Any]) -> Dict[str, Any]:
@@ -1283,13 +1541,14 @@ class AgentRuntime:
                 skill_ids=task.get("skill_ids") or [],
                 command=self.command)},
         ]
-        deadline = min(time.time() + 160, self.deadline - 12)
+        worker_cap = max(160.0, min(360.0, self.budget_policy.hard_budget * 0.4))
+        deadline = min(time.time() + worker_cap, self.deadline - 12)
         # ENG-P0-030：工人**不共享**主理人的护栏 —— 4 个并发 worker 若共用一份计数会
-        # 互相累加误伤（且主循环的 streak 会被工人调用污染）。各自独立实例。
-        w_eval = EvalRuleGovernor()
-        w_loop = LoopGuard()
+        # 互相累加误伤（且主循环的 streak 会被工人调用污染）。各自独立实例，按档定配额/阈值。
+        w_eval = EvalRuleGovernor(quota=self.budget_policy.eval_quota)
+        w_loop = LoopGuard(dup_limit_high=dup_limit_for_tier(self.budget_policy.tier))
         try:
-            for step in range(MAX_WORKER_STEPS):
+            for step in range(self.budget_policy.max_worker_steps):
                 if time.time() > deadline or ctx.reported:
                     break
                 left = max(10.0, min(150.0, deadline - time.time()))
